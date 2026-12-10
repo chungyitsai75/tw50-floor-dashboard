@@ -103,7 +103,7 @@ def fetch_0050():
         status_text, status_cls = "👀 已踩地板線（量能未達 1.5 倍，先觀望等出量）", "badge-amber"
     else:
         diff = close - floor_p
-        status_text = f"❌ 尚未達標（距地板線還差 {diff:.2f} 元，建議保留現金觀望）"
+        status_text = f"❌ 尚未達標（距試單買點還差 {diff:.2f} 元，建議保留現金觀望）"
         status_cls = "badge-gray"
 
     chart_data = {
@@ -270,8 +270,11 @@ def generate_html(etf, chart_data, tw50_rows):
     .kpi {{
       background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
     }}
+    .kpi-trial {{ background: #fff7ed; border-color: #fed7aa; }}
+    .kpi-extreme {{ background: #fef2f2; border-color: #fecaca; }}
     .kpi-label {{ font-size: 0.78rem; color: var(--muted); }}
-    .kpi-val {{ font-size: 1.15rem; font-weight: 700; margin-top: 2px; }}
+    .kpi-val {{ font-size: 1.12rem; font-weight: 700; margin-top: 2px; }}
+    .kpi-sub {{ font-size: 0.75rem; color: var(--muted); margin-top: 2px; }}
     #chart {{ width: 100%; height: 460px; }}
     .controls {{
       display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center;
@@ -318,7 +321,16 @@ def generate_html(etf, chart_data, tw50_rows):
         <div class="kpi"><div class="kpi-label">月線 (20MA)</div><div class="kpi-val">{etf['ma20']:.2f} 元</div></div>
         <div class="kpi"><div class="kpi-label">月線乖離 (3年門檻 {etf['floor_threshold']:.2f}%)</div><div class="kpi-val">{etf['bias']:.2f}%</div></div>
         <div class="kpi"><div class="kpi-label">布林位階 (門檻 {ETF_BB_POS_THRESHOLD:.0f})</div><div class="kpi-val">{etf['bb_pos']:.2f}</div></div>
-        <div class="kpi"><div class="kpi-label">地板線 / 雙重買點價</div><div class="kpi-val">{etf['floor_p']:.2f} / {etf['target_p']:.2f} 元</div></div>
+        <div class="kpi kpi-trial">
+          <div class="kpi-label" style="color:#c2410c;font-weight:700;">🟠 試單買點價 (地板線)</div>
+          <div class="kpi-val" style="color:#ea580c;">{etf['floor_p']:.2f} 元</div>
+          <div class="kpi-sub">需出量 ≥ {TRIAL_VOL_MULTIPLIER}x</div>
+        </div>
+        <div class="kpi kpi-extreme">
+          <div class="kpi-label" style="color:#b91c1c;font-weight:700;">🔺 極端買點價 (地板+下軌)</div>
+          <div class="kpi-val" style="color:#dc2626;">{etf['target_p']:.2f} 元</div>
+          <div class="kpi-sub">需爆量 ≥ {VOL_MULTIPLIER}x</div>
+        </div>
         <div class="kpi"><div class="kpi-label">成交量 / 20日均量</div><div class="kpi-val">{etf['vol_lots']:,} 張 ({etf['vol_ratio']:.2f}x)</div></div>
       </div>
     </div>
