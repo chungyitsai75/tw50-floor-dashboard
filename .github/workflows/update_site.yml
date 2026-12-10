@@ -1,0 +1,42 @@
+name: Daily Floor Stock Dashboard
+
+on:
+  schedule:
+    # UTC 08:30 = 台灣時間 16:30（週一至週五盤後資料最齊全）
+    - cron: "30 8 * * 1-5"
+  workflow_dispatch: # 允許隨時在 GitHub 網頁手動按一下立即更新
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Build Dashboard HTML
+        run: python build_dashboard.py
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: "."
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
