@@ -6,7 +6,8 @@ import pandas as pd
 # ================= 參數設定 =================
 ETF_TICKER = "0050.TW"
 ETF_BB_POS_THRESHOLD = -10.0   # 0050 布林位階門檻 (-10 代表下軌)
-VOL_MULTIPLIER = 2.0           # 爆量倍數門檻 (20日均量的幾倍)
+VOL_MULTIPLIER = 2.0           # 紅 ▲ 極端買點：爆量倍數門檻 (20日均量的 2.0 倍)
+TRIAL_VOL_MULTIPLIER = 1.5     # 橘 ● 試單買點：出量倍數門檻 (20日均量的 1.5 倍)
 SCAN_PERIOD = "3y"             # 0050 與台灣 50 成分股計算歷史地板線的回溯區間
 QUANTILE_LEVEL = 0.05          # 純負乖離第 5 百分位數 (即第 95% 極端負乖離)
 
@@ -49,18 +50,26 @@ def fetch_0050():
     etf_floor_threshold = float(neg_biases.quantile(QUANTILE_LEVEL))
     df["Floor_Price"] = df["MA20"] * (1 + etf_floor_threshold / 100)
 
-    # 保留全部有效資料（約 3 年），供圖表切換區間與標示歷史買點
     df_valid = df.dropna().copy()
     latest = df_valid.iloc[-1]
 
-    # 找出過去 3 年所有符合條件的「歷史適合買點」
-    buy_cond = (
+    # 雙層歷史買點條件（互斥，避免同日重疊）
+    not_limit_down = df_valid["Pct"] > -9.5
+    extreme_cond = (
         (df_valid["Bias20"] <= etf_floor_threshold)
         & (df_valid["BB_Pos"] <= ETF_BB_POS_THRESHOLD)
         & (df_valid["Vol_Ratio"] >= VOL_MULTIPLIER)
-        & (df_valid["Pct"] > -9.5)
+        & not_limit_down
     )
-    buy_df = df_valid[buy_cond]
+    trial_cond = (
+        (df_valid["Bias20"] <= etf_floor_threshold)
+        & (df_valid["Vol_Ratio"] >= TRIAL_VOL_MULTIPLIER)
+        & (~extreme_cond)
+        & not_limit_down
+    )
+
+    extreme_df = df_valid[extreme_cond]
+    trial_df = df_valid[trial_cond]
 
     close = float(latest["Close"])
     ma20 = float(latest["MA20"])
@@ -76,18 +85,25 @@ def fetch_0050():
 
     is_bias_hit = bias <= etf_floor_threshold
     is_bb_hit = bb_pos <= ETF_BB_POS_THRESHOLD
-    is_vol_hit = vol_ratio >= VOL_MULTIPLIER
+    is_vol_extreme = vol_ratio >= VOL_MULTIPLIER
+    is_vol_trial = vol_ratio >= TRIAL_VOL_MULTIPLIER
+    is_limit_down = pct <= -9.5
 
-    if is_bias_hit and is_bb_hit and is_vol_hit:
-        if pct <= -9.5:
+    if is_bias_hit and is_bb_hit and is_vol_extreme:
+        if is_limit_down:
             status_text, status_cls = "⚠️ 疑似跌停，依紀律暫緩抄底", "badge-amber"
         else:
-            status_text, status_cls = "🔥 適合進場（地板+下軌+爆量）", "badge-red"
-    elif is_bias_hit and is_bb_hit:
-        status_text, status_cls = "👀 已進買點區（等待 2 倍爆量）", "badge-amber"
+            status_text, status_cls = "🔺 紅 ▲ 極端買點（地板+下軌+2倍爆量，可積極進場）", "badge-red"
+    elif is_bias_hit and is_vol_trial:
+        if is_limit_down:
+            status_text, status_cls = "⚠️ 疑似跌停，依紀律暫緩抄底", "badge-amber"
+        else:
+            status_text, status_cls = "🟠 橘 ● 試單買點（踩地板+1.5倍出量，可小額試單）", "badge-amber"
+    elif is_bias_hit:
+        status_text, status_cls = "👀 已踩地板線（量能未達 1.5 倍，先觀望等出量）", "badge-amber"
     else:
-        diff = close - target_p
-        status_text = f"❌ 尚未達標（距雙重買點還差 {diff:.2f} 元）" if diff > 0 else "👀 跌破價格門檻（待量能確認）"
+        diff = close - floor_p
+        status_text = f"❌ 尚未達標（距地板線還差 {diff:.2f} 元，建議保留現金觀望）"
         status_cls = "badge-gray"
 
     chart_data = {
@@ -99,8 +115,10 @@ def fetch_0050():
         "bb_lower": [round(float(x), 2) for x in df_valid["BB_Lower"]],
         "vol": [round(float(x)) for x in df_valid["Vol_Lots"]],
         "vol_ma20": [round(float(x)) for x in df_valid["Vol_MA20"]],
-        "buy_dates": [d.strftime("%Y-%m-%d") for d in buy_df.index],
-        "buy_prices": [round(float(x), 2) for x in buy_df["Close"]],
+        "extreme_dates": [d.strftime("%Y-%m-%d") for d in extreme_df.index],
+        "extreme_prices": [round(float(x), 2) for x in extreme_df["Close"]],
+        "trial_dates": [d.strftime("%Y-%m-%d") for d in trial_df.index],
+        "trial_prices": [round(float(x), 2) for x in trial_df["Close"]],
     }
 
     summary = {
@@ -110,15 +128,16 @@ def fetch_0050():
         "ma20": round(ma20, 2),
         "bias": round(bias, 2),
         "floor_threshold": round(etf_floor_threshold, 2),
+        "floor_p": round(floor_p, 2),
         "bb_pos": round(bb_pos, 2),
         "target_p": round(target_p, 2),
-        "diff_p": round(close - target_p, 2),
         "vol_lots": round(vol_lots),
         "vol_ma20": round(vol_ma20),
         "vol_ratio": round(vol_ratio, 2),
         "status_text": status_text,
         "status_cls": status_cls,
-        "buy_count_3y": len(buy_df),
+        "extreme_count_3y": len(extreme_df),
+        "trial_count_3y": len(trial_df),
     }
     return summary, chart_data
 
@@ -234,12 +253,17 @@ def generate_html(etf, chart_data, tw50_rows):
     .card-title {{ font-size: 1.05rem; font-weight: 700; margin: 0 0 12px; color: var(--navy); }}
     .badge {{
       display: inline-block; padding: 6px 12px; border-radius: 8px;
-      font-weight: 700; font-size: 0.92rem; margin-bottom: 12px;
+      font-weight: 700; font-size: 0.92rem; margin-bottom: 10px;
     }}
     .badge-red {{ background: var(--red-bg); color: var(--red-txt); }}
     .badge-amber {{ background: var(--amber-bg); color: var(--amber-txt); }}
     .badge-green {{ background: var(--green-bg); color: var(--green-txt); }}
     .badge-gray {{ background: #e2e8f0; color: #334155; }}
+    .rule-box {{
+      background: #f8fafc; border-left: 4px solid var(--navy); border-radius: 6px;
+      padding: 8px 12px; margin-bottom: 12px; font-size: 0.84rem; color: #334155;
+    }}
+    .rule-box span {{ display: inline-block; margin-right: 14px; }}
     .grid {{
       display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px;
     }}
@@ -248,7 +272,7 @@ def generate_html(etf, chart_data, tw50_rows):
     }}
     .kpi-label {{ font-size: 0.78rem; color: var(--muted); }}
     .kpi-val {{ font-size: 1.15rem; font-weight: 700; margin-top: 2px; }}
-    #chart {{ width: 100%; height: 450px; }}
+    #chart {{ width: 100%; height: 460px; }}
     .controls {{
       display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center;
     }}
@@ -269,7 +293,7 @@ def generate_html(etf, chart_data, tw50_rows):
     tr.row-strong {{ background: var(--red-bg); color: var(--red-txt); font-weight: 700; }}
     tr.row-floor {{ background: var(--amber-bg); color: var(--amber-txt); font-weight: 600; }}
     @media (max-width: 640px) {{
-      #chart {{ height: 370px; }}
+      #chart {{ height: 380px; }}
       .search-input {{ margin-left: 0; width: 100%; }}
     }}
   </style>
@@ -281,23 +305,27 @@ def generate_html(etf, chart_data, tw50_rows):
   </header>
 
   <div class="container">
-    <!-- 0050 即時判定 -->
+    <!-- 0050 即時判定（雙層買點） -->
     <div class="card">
       <div class="card-title">🎯 0050 (元大台灣50) 即時買點判定</div>
       <div class="badge {etf['status_cls']}">{etf['status_text']}</div>
+      <div class="rule-box">
+        <span><strong style="color:#dc2626;">紅 ▲ 極端買點：</strong>踩地板線 + 破布林下軌 + 爆量 ≥ {VOL_MULTIPLIER}x</span>
+        <span><strong style="color:#ea580c;">橘 ● 試單買點：</strong>踩地板線 + 出量 ≥ {TRIAL_VOL_MULTIPLIER}x（適合第1批試單）</span>
+      </div>
       <div class="grid">
         <div class="kpi"><div class="kpi-label">最新收盤價</div><div class="kpi-val">{etf['close']:.2f} 元 ({etf['pct']:+.2f}%)</div></div>
         <div class="kpi"><div class="kpi-label">月線 (20MA)</div><div class="kpi-val">{etf['ma20']:.2f} 元</div></div>
-        <div class="kpi"><div class="kpi-label">月線乖離 (動態3年門檻 {etf['floor_threshold']:.2f}%)</div><div class="kpi-val">{etf['bias']:.2f}%</div></div>
+        <div class="kpi"><div class="kpi-label">月線乖離 (3年門檻 {etf['floor_threshold']:.2f}%)</div><div class="kpi-val">{etf['bias']:.2f}%</div></div>
         <div class="kpi"><div class="kpi-label">布林位階 (門檻 {ETF_BB_POS_THRESHOLD:.0f})</div><div class="kpi-val">{etf['bb_pos']:.2f}</div></div>
-        <div class="kpi"><div class="kpi-label">雙重買點目標價</div><div class="kpi-val">{etf['target_p']:.2f} 元</div></div>
+        <div class="kpi"><div class="kpi-label">地板線 / 雙重買點價</div><div class="kpi-val">{etf['floor_p']:.2f} / {etf['target_p']:.2f} 元</div></div>
         <div class="kpi"><div class="kpi-label">成交量 / 20日均量</div><div class="kpi-val">{etf['vol_lots']:,} 張 ({etf['vol_ratio']:.2f}x)</div></div>
       </div>
     </div>
 
-    <!-- 雙軸互動圖表（含歷史買點標記） -->
+    <!-- 雙軸互動圖表（紅 ▲ 極端買點 + 橘 ● 試單買點） -->
     <div class="card">
-      <div class="card-title">📈 0050 量價雙軸圖 & 歷史買點（近 3 年共出現 {etf['buy_count_3y']} 次 ▲ 適合買點）</div>
+      <div class="card-title">📈 0050 量價雙軸圖 & 歷史買點（近 3 年：紅 ▲ 極端 {etf['extreme_count_3y']} 次 ｜ 橘 ● 試單 {etf['trial_count_3y']} 次）</div>
       <div id="chart"></div>
     </div>
 
@@ -366,7 +394,12 @@ def generate_html(etf, chart_data, tw50_rows):
         line: {{ color: '#dc2626', width: 1.8, dash: 'dash' }}, yaxis: 'y2'
       }},
       {{
-        x: chartData.buy_dates, y: chartData.buy_prices, name: '▲ 適合買點', type: 'scatter', mode: 'markers',
+        x: chartData.trial_dates, y: chartData.trial_prices, name: '● 試單買點(1.5x量)', type: 'scatter', mode: 'markers',
+        marker: {{ symbol: 'circle', size: 10, color: '#f97316', line: {{ color: '#ffffff', width: 1.5 }} }},
+        yaxis: 'y2'
+      }},
+      {{
+        x: chartData.extreme_dates, y: chartData.extreme_prices, name: '▲ 極端買點(2x量+下軌)', type: 'scatter', mode: 'markers',
         marker: {{ symbol: 'triangle-up', size: 13, color: '#dc2626', line: {{ color: '#ffffff', width: 1.5 }} }},
         yaxis: 'y2'
       }}
@@ -375,7 +408,7 @@ def generate_html(etf, chart_data, tw50_rows):
     const layout = {{
       margin: {{ l: 55, r: 50, t: 35, b: 40 }},
       hovermode: 'x unified',
-      legend: {{ orientation: 'h', y: -0.22, x: 0.5, xanchor: 'center' }},
+      legend: {{ orientation: 'h', y: -0.24, x: 0.5, xanchor: 'center' }},
       yaxis: {{ title: '成交量(張)', showgrid: false }},
       yaxis2: {{ title: '股價(元)', overlaying: 'y', side: 'right', showgrid: true, gridcolor: '#f1f5f9' }},
       xaxis: {{
