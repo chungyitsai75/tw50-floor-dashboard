@@ -1,36 +1,67 @@
 import json
+import urllib.request
 from datetime import datetime, timezone, timedelta
 import yfinance as yf
 import pandas as pd
 
-# ================= 參數設定 =================
+# ================= 參數設定（需與 Private Repo 的 config.yaml 同步） =================
 ETF_TICKER = "0050.TW"
+ETF_FLOOR_THRESHOLD = -4.89    # 0050 固定月線負乖離門檻 (%)，與 config.yaml 一致
 ETF_BB_POS_THRESHOLD = -10.0   # 0050 布林位階門檻 (-10 代表下軌)
-VOL_MULTIPLIER = 2.0           # 紅 ▲ 極端買點：爆量倍數門檻 (20日均量的 2.0 倍)
-TRIAL_VOL_MULTIPLIER = 1.5     # 橘 ● 試單買點：出量倍數門檻 (20日均量的 1.5 倍)
-SCAN_PERIOD = "3y"             # 0050 與台灣 50 成分股計算歷史地板線的回溯區間
+VOL_MULTIPLIER = 2.0           # 紅 ▲ 極端買點：爆量倍數門檻 (前 20 日均量的 2.0 倍)
+TRIAL_VOL_MULTIPLIER = 1.5     # 橘 ● 試單買點：出量倍數門檻 (前 20 日均量的 1.5 倍)
+ETF_CHART_PERIOD = "5y"        # 0050 網頁圖表回溯區間
+STOCK_SCAN_PERIOD = "2y"       # 個股抓取區間（確保足夠計算 MA20 + 滾動 250 日）
+STOCK_ROLLING_DAYS = 250       # 個股地板線滾動天數（含當天，與 floor_alert.py 一致）
+MIN_NEG_SAMPLES = 20           # 個股負乖離最低樣本數（與 floor_alert.py 一致）
 QUANTILE_LEVEL = 0.05          # 純負乖離第 5 百分位數 (即第 95% 極端負乖離)
 
-TW50_TICKERS = {
+# 元大 API 失敗時的備份名單（與 floor_alert.py 一致，共 50 檔）
+TW50_BACKUP = {
     "2330.TW": "台積電", "2317.TW": "鴻海", "2454.TW": "聯發科", "2308.TW": "台達電",
     "2382.TW": "廣達", "2881.TW": "富邦金", "2882.TW": "國泰金", "2891.TW": "中信金",
     "3711.TW": "日月光投控", "2303.TW": "聯電", "2412.TW": "中華電", "2886.TW": "兆豐金",
     "2884.TW": "玉山金", "2357.TW": "華碩", "3231.TW": "緯創", "2345.TW": "智邦",
-    "3034.TW": "聯詠", "2885.TW": "元大金", "2892.TW": "第一金", "5880.TW": "合庫金",
-    "2880.TW": "華南金", "1216.TW": "統一", "2002.TW": "中鋼", "2301.TW": "光寶科",
-    "2327.TW": "國巨", "2379.TW": "瑞昱", "2395.TW": "研華", "3008.TW": "大立光",
-    "3045.TW": "台灣大", "4904.TW": "遠傳", "2603.TW": "長榮", "2609.TW": "陽明",
-    "2883.TW": "凱基金", "2887.TW": "台新金", "2890.TW": "永豐金", "5871.TW": "中租-KY",
-    "5876.TW": "上海商銀", "6669.TW": "緯穎", "3017.TW": "奇鋐", "3661.TW": "世芯-KY",
-    "2207.TW": "和泰車", "1301.TW": "台塑", "1303.TW": "南亞", "1326.TW": "台化",
-    "1101.TW": "台泥", "2912.TW": "統一超", "4938.TW": "和碩", "2376.TW": "技嘉",
-    "2383.TW": "台光電", "2360.TW": "致茂"
+    "2885.TW": "元大金", "2892.TW": "第一金", "5880.TW": "合庫金", "2880.TW": "華南金",
+    "1216.TW": "統一", "2301.TW": "光寶科", "2327.TW": "國巨", "2395.TW": "研華",
+    "3008.TW": "大立光", "3045.TW": "台灣大", "4904.TW": "遠傳", "2603.TW": "長榮",
+    "2609.TW": "陽明", "2883.TW": "凱基金", "2887.TW": "台新金", "2890.TW": "永豐金",
+    "5871.TW": "中租-KY", "5876.TW": "上海商銀", "6669.TW": "緯穎", "3017.TW": "奇鋐",
+    "1301.TW": "台塑", "1303.TW": "南亞", "1326.TW": "台化", "1101.TW": "台泥",
+    "4938.TW": "和碩", "2376.TW": "技嘉", "2383.TW": "台光電", "2360.TW": "致茂",
+    "2408.TW": "南亞科", "7769.TW": "鴻勁", "2368.TW": "金像電", "2344.TW": "華邦電",
+    "3037.TW": "欣興", "6446.TW": "藥華藥"
 }
-# ===========================================
+# ====================================================================================
+
+
+def get_tw50_constituents():
+    """優先從元大投信 API 抓取最新 0050 成分股（相容 dict/list 與大小寫欄位），失敗退回備份名單"""
+    url = "https://www.yuantaetfs.com/api/StkWeights?date=&fundid=1066"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+
+        # 相容回傳為 {"data": [...]} 或直接為 [...]
+        items = raw.get("data") or raw.get("Data") or [] if isinstance(raw, dict) else raw
+        tickers = {}
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            code = str(item.get("code") or item.get("Code") or item.get("CODE") or "").strip()
+            name = str(item.get("name") or item.get("Name") or item.get("NAME") or "").strip()
+            if code.isdigit() and len(code) == 4 and name:
+                tickers[f"{code}.TW"] = name
+        if len(tickers) >= 40:
+            return tickers, "元大投信 API（即時）"
+    except Exception as e:
+        print(f"⚠️ 元大 API 抓取失敗，改用備份名單：{e}")
+    return TW50_BACKUP, "內建備份名單（API 暫時無法連線）"
 
 
 def fetch_0050():
-    df = yf.download(ETF_TICKER, period=SCAN_PERIOD, interval="1d", auto_adjust=True, progress=False)
+    df = yf.download(ETF_TICKER, period=ETF_CHART_PERIOD, interval="1d", auto_adjust=True, progress=False)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
@@ -40,15 +71,15 @@ def fetch_0050():
     df["BB_Lower"] = df["MA20"] - 2 * df["STD20"]
     df["Bias20"] = (df["Close"] - df["MA20"]) / df["MA20"] * 100
     df["BB_Pos"] = ((df["Close"] - df["MA20"]) / (2 * df["STD20"])) * 10
+
+    # 固定地板線：MA20 * (1 - 4.89%)
+    df["Floor_Price"] = df["MA20"] * (1 + ETF_FLOOR_THRESHOLD / 100)
+
+    # 量比分母：前 20 日均量（不含當天），與 floor_alert.py 一致
     df["Vol_Lots"] = df["Volume"] / 1000
-    df["Vol_MA20"] = df["Vol_Lots"].rolling(20).mean()
+    df["Vol_MA20"] = df["Vol_Lots"].rolling(20).mean().shift(1)
     df["Vol_Ratio"] = df["Vol_Lots"] / df["Vol_MA20"]
     df["Pct"] = df["Close"].pct_change() * 100
-
-    # 動態計算 0050 近 3 年純負乖離第 95% 門檻
-    neg_biases = df.loc[df["Bias20"] < 0, "Bias20"].dropna()
-    etf_floor_threshold = float(neg_biases.quantile(QUANTILE_LEVEL))
-    df["Floor_Price"] = df["MA20"] * (1 + etf_floor_threshold / 100)
 
     df_valid = df.dropna().copy()
     latest = df_valid.iloc[-1]
@@ -56,13 +87,13 @@ def fetch_0050():
     # 雙層歷史買點條件（互斥，避免同日重疊）
     not_limit_down = df_valid["Pct"] > -9.5
     extreme_cond = (
-        (df_valid["Bias20"] <= etf_floor_threshold)
+        (df_valid["Bias20"] <= ETF_FLOOR_THRESHOLD)
         & (df_valid["BB_Pos"] <= ETF_BB_POS_THRESHOLD)
         & (df_valid["Vol_Ratio"] >= VOL_MULTIPLIER)
         & not_limit_down
     )
     trial_cond = (
-        (df_valid["Bias20"] <= etf_floor_threshold)
+        (df_valid["Bias20"] <= ETF_FLOOR_THRESHOLD)
         & (df_valid["Vol_Ratio"] >= TRIAL_VOL_MULTIPLIER)
         & (~extreme_cond)
         & not_limit_down
@@ -83,7 +114,7 @@ def fetch_0050():
     vol_ratio = float(latest["Vol_Ratio"])
     pct = float(latest["Pct"])
 
-    is_bias_hit = bias <= etf_floor_threshold
+    is_bias_hit = bias <= ETF_FLOOR_THRESHOLD
     is_bb_hit = bb_pos <= ETF_BB_POS_THRESHOLD
     is_vol_extreme = vol_ratio >= VOL_MULTIPLIER
     is_vol_trial = vol_ratio >= TRIAL_VOL_MULTIPLIER
@@ -127,7 +158,7 @@ def fetch_0050():
         "pct": round(pct, 2),
         "ma20": round(ma20, 2),
         "bias": round(bias, 2),
-        "floor_threshold": round(etf_floor_threshold, 2),
+        "floor_threshold": round(ETF_FLOOR_THRESHOLD, 2),
         "floor_p": round(floor_p, 2),
         "bb_pos": round(bb_pos, 2),
         "target_p": round(target_p, 2),
@@ -136,47 +167,66 @@ def fetch_0050():
         "vol_ratio": round(vol_ratio, 2),
         "status_text": status_text,
         "status_cls": status_cls,
-        "extreme_count_3y": len(extreme_df),
-        "trial_count_3y": len(trial_df),
+        "extreme_count_5y": len(extreme_df),
+        "trial_count_5y": len(trial_df),
     }
     return summary, chart_data
 
 
 def fetch_tw50():
-    tickers_list = list(TW50_TICKERS.keys())
+    tw50_dict, source_label = get_tw50_constituents()
+    tickers_list = list(tw50_dict.keys())
     data = yf.download(
-        tickers_list, period=SCAN_PERIOD, interval="1d",
+        tickers_list, period=STOCK_SCAN_PERIOD, interval="1d",
         auto_adjust=True, group_by="ticker", threads=True, progress=False
     )
 
     rows = []
+    failed_tickers = []
+
     for ticker in tickers_list:
+        code = ticker.replace(".TW", "")
+        name = tw50_dict[ticker]
         try:
             df = data[ticker].dropna().copy()
             if len(df) < 60:
+                failed_tickers.append(f"{code} {name} (資料不足)")
                 continue
 
             df["MA20"] = df["Close"].rolling(20).mean()
             df["STD20"] = df["Close"].rolling(20).std(ddof=0)
             df["Bias20"] = (df["Close"] - df["MA20"]) / df["MA20"] * 100
             df["BB_Pos"] = ((df["Close"] - df["MA20"]) / (2 * df["STD20"])) * 10
+
+            # 量比分母：前 20 日均量（不含當天），與 floor_alert.py 一致
             df["Vol_Lots"] = df["Volume"] / 1000
-            df["Vol_MA20"] = df["Vol_Lots"].rolling(20).mean()
+            df["Vol_MA20"] = df["Vol_Lots"].rolling(20).mean().shift(1)
             df["Vol_Ratio"] = df["Vol_Lots"] / df["Vol_MA20"]
             df["Pct"] = df["Close"].pct_change() * 100
 
-            neg_biases = df.loc[df["Bias20"] < 0, "Bias20"]
-            if len(neg_biases) < 20:
+            # 個股地板線：滾動近 250 日（含當天，最低樣本數 20），與 floor_alert.py 一致
+            recent_250 = df.dropna(subset=["Bias20"]).tail(STOCK_ROLLING_DAYS)
+            neg_biases = recent_250.loc[recent_250["Bias20"] < 0, "Bias20"]
+            if len(neg_biases) < MIN_NEG_SAMPLES:
+                failed_tickers.append(f"{code} {name} (負乖離樣本不足)")
                 continue
             stock_floor = float(neg_biases.quantile(QUANTILE_LEVEL))
 
             latest = df.iloc[-1]
+            if pd.isna(latest["Vol_Ratio"]) or pd.isna(latest["Bias20"]):
+                failed_tickers.append(f"{code} {name} (最新指標缺值)")
+                continue
+
             bias = float(latest["Bias20"])
             vol_ratio = float(latest["Vol_Ratio"])
+            pct = float(latest["Pct"])
             is_floor = bias <= stock_floor
             is_vol = vol_ratio >= VOL_MULTIPLIER
+            is_limit_down = pct <= -9.5
 
-            if is_floor and is_vol:
+            if is_floor and is_limit_down:
+                status, st_key, prio = "⚠️ 跌停勿買", "floor", 2
+            elif is_floor and is_vol:
                 status, st_key, prio = "🔥 地板+爆量", "strong", 1
             elif is_floor:
                 status, st_key, prio = "👀 僅踩地板", "floor", 2
@@ -187,10 +237,10 @@ def fetch_tw50():
                 "prio": prio,
                 "st_key": st_key,
                 "status": status,
-                "code": ticker.replace(".TW", ""),
-                "name": TW50_TICKERS[ticker],
+                "code": code,
+                "name": name,
                 "close": round(float(latest["Close"]), 2),
-                "pct": round(float(latest["Pct"]), 2),
+                "pct": round(pct, 2),
                 "bias": round(bias, 2),
                 "floor": round(stock_floor, 2),
                 "bb_pos": round(float(latest["BB_Pos"]), 1),
@@ -198,13 +248,14 @@ def fetch_tw50():
                 "vol_ratio": round(vol_ratio, 2),
             })
         except Exception:
+            failed_tickers.append(f"{code} {name}")
             continue
 
     rows.sort(key=lambda x: (x["prio"], -x["vol_ratio"]))
-    return rows
+    return rows, failed_tickers, source_label
 
 
-def generate_html(etf, chart_data, tw50_rows):
+def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label):
     tw_tz = timezone(timedelta(hours=8))
     updated_at = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M (台北時間)")
 
@@ -218,6 +269,11 @@ def generate_html(etf, chart_data, tw50_rows):
         panic_text, panic_cls = f"⚠️ 局部修正警戒（{total_hit} 檔踩地板）", "badge-amber"
     else:
         panic_text, panic_cls = f"✅ 市場情緒平穩（{total_hit} 檔踩地板）", "badge-green"
+
+    failed_html = ""
+    if failed_tickers:
+        failed_str = "、".join(failed_tickers)
+        failed_html = f'<div class="warn-box">⚠️ 本次有 {len(failed_tickers)} 檔抓取失敗（未列入下表）：{failed_str}</div>'
 
     html = f"""<!DOCTYPE html>
 <html lang="zh-Hant">
@@ -264,6 +320,10 @@ def generate_html(etf, chart_data, tw50_rows):
       padding: 8px 12px; margin-bottom: 12px; font-size: 0.84rem; color: #334155;
     }}
     .rule-box span {{ display: inline-block; margin-right: 14px; }}
+    .warn-box {{
+      background: #fffbeb; border: 1px solid #fde68a; color: #92400e;
+      border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 0.84rem;
+    }}
     .grid {{
       display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px;
     }}
@@ -313,13 +373,13 @@ def generate_html(etf, chart_data, tw50_rows):
       <div class="card-title">🎯 0050 (元大台灣50) 即時買點判定</div>
       <div class="badge {etf['status_cls']}">{etf['status_text']}</div>
       <div class="rule-box">
-        <span><strong style="color:#dc2626;">紅 ▲ 極端買點：</strong>踩地板線 + 破布林下軌 + 爆量 ≥ {VOL_MULTIPLIER}x</span>
-        <span><strong style="color:#ea580c;">橘 ● 試單買點：</strong>踩地板線 + 出量 ≥ {TRIAL_VOL_MULTIPLIER}x（適合第1批試單）</span>
+        <span><strong style="color:#dc2626;">紅 ▲ 極端買點：</strong>踩地板線 ({etf['floor_threshold']:.2f}%) + 破布林下軌 + 爆量 ≥ {VOL_MULTIPLIER}x</span>
+        <span><strong style="color:#ea580c;">橘 ● 試單買點：</strong>踩地板線 ({etf['floor_threshold']:.2f}%) + 出量 ≥ {TRIAL_VOL_MULTIPLIER}x（適合第1批試單）</span>
       </div>
       <div class="grid">
         <div class="kpi"><div class="kpi-label">最新收盤價</div><div class="kpi-val">{etf['close']:.2f} 元 ({etf['pct']:+.2f}%)</div></div>
         <div class="kpi"><div class="kpi-label">月線 (20MA)</div><div class="kpi-val">{etf['ma20']:.2f} 元</div></div>
-        <div class="kpi"><div class="kpi-label">月線乖離 (3年門檻 {etf['floor_threshold']:.2f}%)</div><div class="kpi-val">{etf['bias']:.2f}%</div></div>
+        <div class="kpi"><div class="kpi-label">月線乖離 (固定門檻 {etf['floor_threshold']:.2f}%)</div><div class="kpi-val">{etf['bias']:.2f}%</div></div>
         <div class="kpi"><div class="kpi-label">布林位階 (門檻 {ETF_BB_POS_THRESHOLD:.0f})</div><div class="kpi-val">{etf['bb_pos']:.2f}</div></div>
         <div class="kpi kpi-trial">
           <div class="kpi-label" style="color:#c2410c;font-weight:700;">🟠 試單買點價 (地板線)</div>
@@ -331,24 +391,25 @@ def generate_html(etf, chart_data, tw50_rows):
           <div class="kpi-val" style="color:#dc2626;">{etf['target_p']:.2f} 元</div>
           <div class="kpi-sub">需爆量 ≥ {VOL_MULTIPLIER}x</div>
         </div>
-        <div class="kpi"><div class="kpi-label">成交量 / 20日均量</div><div class="kpi-val">{etf['vol_lots']:,} 張 ({etf['vol_ratio']:.2f}x)</div></div>
+        <div class="kpi"><div class="kpi-label">成交量 / 前20日均量</div><div class="kpi-val">{etf['vol_lots']:,} 張 ({etf['vol_ratio']:.2f}x)</div></div>
       </div>
     </div>
 
     <!-- 雙軸互動圖表（紅 ▲ 極端買點 + 橘 ● 試單買點） -->
     <div class="card">
-      <div class="card-title">📈 0050 量價雙軸圖 & 歷史買點（近 3 年：紅 ▲ 極端 {etf['extreme_count_3y']} 次 ｜ 橘 ● 試單 {etf['trial_count_3y']} 次）</div>
+      <div class="card-title">📈 0050 量價雙軸圖 & 歷史買點（近 5 年：紅 ▲ 極端 {etf['extreme_count_5y']} 次 ｜ 橘 ● 試單 {etf['trial_count_5y']} 次）</div>
       <div id="chart"></div>
     </div>
 
     <!-- 台灣 50 掃描表 -->
     <div class="card">
-      <div class="card-title">🔍 台灣 50 成分股地板與量能掃描（共 {len(tw50_rows)} 檔）</div>
+      <div class="card-title">🔍 台灣 50 成分股地板與量能掃描（成功 {len(tw50_rows)} 檔 ｜ 名單來源：{source_label}）</div>
       <div class="badge {panic_cls}">{panic_text} ｜ 爆量達標 {strong_cnt} 檔</div>
+      {failed_html}
       <div class="controls">
         <button class="btn active" onclick="filterTable('all', this)">全部 ({len(tw50_rows)})</button>
         <button class="btn" onclick="filterTable('strong', this)">🔥 地板+爆量 ({strong_cnt})</button>
-        <button class="btn" onclick="filterTable('floor', this)">👀 僅踩地板 ({floor_cnt})</button>
+        <button class="btn" onclick="filterTable('floor', this)">👀 僅踩地板/跌停 ({floor_cnt})</button>
         <input id="searchBox" class="search-input" type="text" placeholder="搜尋代號或名稱..." oninput="renderTable()" />
       </div>
       <div class="table-wrap">
@@ -356,8 +417,8 @@ def generate_html(etf, chart_data, tw50_rows):
           <thead>
             <tr>
               <th>訊號狀態</th><th>代號</th><th>名稱</th><th>收盤價</th>
-              <th>漲跌幅</th><th>目前乖離</th><th>專屬地板(95%)</th>
-              <th>布林位階</th><th>成交量(張)</th><th>量比(x)</th>
+              <th>漲跌幅</th><th>目前乖離</th><th>專屬地板(滾動250日)</th>
+              <th>布林位階</th><th>成交量(張)</th><th>量比(前20日)</th>
             </tr>
           </thead>
           <tbody id="tw50Body"></tbody>
@@ -371,7 +432,7 @@ def generate_html(etf, chart_data, tw50_rows):
     const tw50Rows = {json.dumps(tw50_rows, ensure_ascii=False)};
     let currentFilter = 'all';
 
-    // 預設顯示區間：最近 1 年（約 250 個交易日），可透過上方按鈕切換 3 個月或全部 3 年
+    // 預設顯示區間：最近 1 年（約 250 個交易日），可透過上方按鈕切換
     const totalDays = chartData.dates.length;
     const defaultStart = chartData.dates[Math.max(0, totalDays - 250)];
     const defaultEnd = chartData.dates[totalDays - 1];
@@ -382,7 +443,7 @@ def generate_html(etf, chart_data, tw50_rows):
         marker: {{ color: 'rgba(148, 163, 184, 0.45)' }}, yaxis: 'y'
       }},
       {{
-        x: chartData.dates, y: chartData.vol_ma20, name: '20日均量(張)', type: 'scatter', mode: 'lines',
+        x: chartData.dates, y: chartData.vol_ma20, name: '前20日均量(張)', type: 'scatter', mode: 'lines',
         line: {{ color: '#d97706', width: 1.5, dash: 'dot' }}, yaxis: 'y'
       }},
       {{
@@ -402,16 +463,16 @@ def generate_html(etf, chart_data, tw50_rows):
         line: {{ color: '#7c3aed', width: 1.4, dash: 'dashdot' }}, yaxis: 'y2'
       }},
       {{
-        x: chartData.dates, y: chartData.floor, name: '地板線(右軸)', type: 'scatter', mode: 'lines',
+        x: chartData.dates, y: chartData.floor, name: '地板線 {etf['floor_threshold']:.2f}%(右軸)', type: 'scatter', mode: 'lines',
         line: {{ color: '#dc2626', width: 1.8, dash: 'dash' }}, yaxis: 'y2'
       }},
       {{
-        x: chartData.trial_dates, y: chartData.trial_prices, name: '● 試單買點(1.5x量)', type: 'scatter', mode: 'markers',
+        x: chartData.trial_dates, y: chartData.trial_prices, name: '● 試單買點({TRIAL_VOL_MULTIPLIER}x量)', type: 'scatter', mode: 'markers',
         marker: {{ symbol: 'circle', size: 10, color: '#f97316', line: {{ color: '#ffffff', width: 1.5 }} }},
         yaxis: 'y2'
       }},
       {{
-        x: chartData.extreme_dates, y: chartData.extreme_prices, name: '▲ 極端買點(2x量+下軌)', type: 'scatter', mode: 'markers',
+        x: chartData.extreme_dates, y: chartData.extreme_prices, name: '▲ 極端買點({VOL_MULTIPLIER}x量+下軌)', type: 'scatter', mode: 'markers',
         marker: {{ symbol: 'triangle-up', size: 13, color: '#dc2626', line: {{ color: '#ffffff', width: 1.5 }} }},
         yaxis: 'y2'
       }}
@@ -430,7 +491,8 @@ def generate_html(etf, chart_data, tw50_rows):
           buttons: [
             {{ count: 3, label: '3個月', step: 'month', stepmode: 'backward' }},
             {{ count: 1, label: '1年', step: 'year', stepmode: 'backward' }},
-            {{ step: 'all', label: '全部3年' }}
+            {{ count: 3, label: '3年', step: 'year', stepmode: 'backward' }},
+            {{ step: 'all', label: '全部5年' }}
           ]
         }}
       }}
@@ -473,13 +535,13 @@ def generate_html(etf, chart_data, tw50_rows):
 
     with open("index.html", "w", encoding="utf-8") as f:
         f.write(html)
-    print("✅ 互動網頁 index.html 產出完成！")
+    print(f"✅ 互動網頁 index.html 產出完成！（成功 {len(tw50_rows)} 檔，失敗 {len(failed_tickers)} 檔）")
 
 
 def main():
     etf, chart_data = fetch_0050()
-    tw50_rows = fetch_tw50()
-    generate_html(etf, chart_data, tw50_rows)
+    tw50_rows, failed_tickers, source_label = fetch_tw50()
+    generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label)
 
 
 if __name__ == "__main__":
