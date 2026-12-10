@@ -29,7 +29,6 @@ TW50_TICKERS = {
 
 
 def fetch_0050():
-    # 改抓 3 年資料，動態計算 0050 最新 95% 純負乖離地板線
     df = yf.download(ETF_TICKER, period=SCAN_PERIOD, interval="1d", auto_adjust=True, progress=False)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
@@ -50,9 +49,18 @@ def fetch_0050():
     etf_floor_threshold = float(neg_biases.quantile(QUANTILE_LEVEL))
     df["Floor_Price"] = df["MA20"] * (1 + etf_floor_threshold / 100)
 
-    # 圖表維持只畫最近 60 個交易日，手機好閱讀
-    df_valid = df.dropna().tail(60).copy()
+    # 保留全部有效資料（約 3 年），供圖表切換區間與標示歷史買點
+    df_valid = df.dropna().copy()
     latest = df_valid.iloc[-1]
+
+    # 找出過去 3 年所有符合條件的「歷史適合買點」
+    buy_cond = (
+        (df_valid["Bias20"] <= etf_floor_threshold)
+        & (df_valid["BB_Pos"] <= ETF_BB_POS_THRESHOLD)
+        & (df_valid["Vol_Ratio"] >= VOL_MULTIPLIER)
+        & (df_valid["Pct"] > -9.5)
+    )
+    buy_df = df_valid[buy_cond]
 
     close = float(latest["Close"])
     ma20 = float(latest["MA20"])
@@ -91,6 +99,8 @@ def fetch_0050():
         "bb_lower": [round(float(x), 2) for x in df_valid["BB_Lower"]],
         "vol": [round(float(x)) for x in df_valid["Vol_Lots"]],
         "vol_ma20": [round(float(x)) for x in df_valid["Vol_MA20"]],
+        "buy_dates": [d.strftime("%Y-%m-%d") for d in buy_df.index],
+        "buy_prices": [round(float(x), 2) for x in buy_df["Close"]],
     }
 
     summary = {
@@ -108,6 +118,7 @@ def fetch_0050():
         "vol_ratio": round(vol_ratio, 2),
         "status_text": status_text,
         "status_cls": status_cls,
+        "buy_count_3y": len(buy_df),
     }
     return summary, chart_data
 
@@ -237,7 +248,7 @@ def generate_html(etf, chart_data, tw50_rows):
     }}
     .kpi-label {{ font-size: 0.78rem; color: var(--muted); }}
     .kpi-val {{ font-size: 1.15rem; font-weight: 700; margin-top: 2px; }}
-    #chart {{ width: 100%; height: 420px; }}
+    #chart {{ width: 100%; height: 450px; }}
     .controls {{
       display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center;
     }}
@@ -258,7 +269,7 @@ def generate_html(etf, chart_data, tw50_rows):
     tr.row-strong {{ background: var(--red-bg); color: var(--red-txt); font-weight: 700; }}
     tr.row-floor {{ background: var(--amber-bg); color: var(--amber-txt); font-weight: 600; }}
     @media (max-width: 640px) {{
-      #chart {{ height: 340px; }}
+      #chart {{ height: 370px; }}
       .search-input {{ margin-left: 0; width: 100%; }}
     }}
   </style>
@@ -284,9 +295,9 @@ def generate_html(etf, chart_data, tw50_rows):
       </div>
     </div>
 
-    <!-- 雙軸互動圖表 -->
+    <!-- 雙軸互動圖表（含歷史買點標記） -->
     <div class="card">
-      <div class="card-title">📈 0050 近期量價雙軸圖（點擊圖例可開關線條）</div>
+      <div class="card-title">📈 0050 量價雙軸圖 & 歷史買點（近 3 年共出現 {etf['buy_count_3y']} 次 ▲ 適合買點）</div>
       <div id="chart"></div>
     </div>
 
@@ -320,7 +331,11 @@ def generate_html(etf, chart_data, tw50_rows):
     const tw50Rows = {json.dumps(tw50_rows, ensure_ascii=False)};
     let currentFilter = 'all';
 
-    // 繪製 Plotly 雙軸圖表
+    // 預設顯示區間：最近 1 年（約 250 個交易日），可透過上方按鈕切換 3 個月或全部 3 年
+    const totalDays = chartData.dates.length;
+    const defaultStart = chartData.dates[Math.max(0, totalDays - 250)];
+    const defaultEnd = chartData.dates[totalDays - 1];
+
     const traces = [
       {{
         x: chartData.dates, y: chartData.vol, name: '日成交量(張)', type: 'bar',
@@ -332,7 +347,7 @@ def generate_html(etf, chart_data, tw50_rows):
       }},
       {{
         x: chartData.dates, y: chartData.close, name: '0050 收盤價(右軸)', type: 'scatter', mode: 'lines',
-        line: {{ color: '#1e3a5f', width: 2.5 }}, yaxis: 'y2'
+        line: {{ color: '#1e3a5f', width: 2.2 }}, yaxis: 'y2'
       }},
       {{
         x: chartData.dates, y: chartData.ma20, name: '月線 20MA(右軸)', type: 'scatter', mode: 'lines',
@@ -340,25 +355,40 @@ def generate_html(etf, chart_data, tw50_rows):
       }},
       {{
         x: chartData.dates, y: chartData.bb_upper, name: '布林上軌(右軸)', type: 'scatter', mode: 'lines',
-        line: {{ color: '#16a34a', width: 1.5, dash: 'dashdot' }}, yaxis: 'y2'
+        line: {{ color: '#16a34a', width: 1.4, dash: 'dashdot' }}, yaxis: 'y2'
       }},
       {{
         x: chartData.dates, y: chartData.bb_lower, name: '布林下軌(右軸)', type: 'scatter', mode: 'lines',
-        line: {{ color: '#7c3aed', width: 1.5, dash: 'dashdot' }}, yaxis: 'y2'
+        line: {{ color: '#7c3aed', width: 1.4, dash: 'dashdot' }}, yaxis: 'y2'
       }},
       {{
         x: chartData.dates, y: chartData.floor, name: '地板線(右軸)', type: 'scatter', mode: 'lines',
-        line: {{ color: '#dc2626', width: 2, dash: 'dash' }}, yaxis: 'y2'
+        line: {{ color: '#dc2626', width: 1.8, dash: 'dash' }}, yaxis: 'y2'
+      }},
+      {{
+        x: chartData.buy_dates, y: chartData.buy_prices, name: '▲ 適合買點', type: 'scatter', mode: 'markers',
+        marker: {{ symbol: 'triangle-up', size: 13, color: '#dc2626', line: {{ color: '#ffffff', width: 1.5 }} }},
+        yaxis: 'y2'
       }}
     ];
 
     const layout = {{
-      margin: {{ l: 55, r: 50, t: 10, b: 40 }},
+      margin: {{ l: 55, r: 50, t: 35, b: 40 }},
       hovermode: 'x unified',
       legend: {{ orientation: 'h', y: -0.22, x: 0.5, xanchor: 'center' }},
       yaxis: {{ title: '成交量(張)', showgrid: false }},
       yaxis2: {{ title: '股價(元)', overlaying: 'y', side: 'right', showgrid: true, gridcolor: '#f1f5f9' }},
-      xaxis: {{ tickformat: '%m/%d' }}
+      xaxis: {{
+        tickformat: '%Y/%m',
+        range: [defaultStart, defaultEnd],
+        rangeselector: {{
+          buttons: [
+            {{ count: 3, label: '3個月', step: 'month', stepmode: 'backward' }},
+            {{ count: 1, label: '1年', step: 'year', stepmode: 'backward' }},
+            {{ step: 'all', label: '全部3年' }}
+          ]
+        }}
+      }}
     }};
 
     Plotly.newPlot('chart', traces, layout, {{ responsive: true, displayModeBar: false }});
