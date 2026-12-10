@@ -36,6 +36,7 @@ def fetch_0050():
 
     df["MA20"] = df["Close"].rolling(20).mean()
     df["STD20"] = df["Close"].rolling(20).std(ddof=0)
+    df["BB_Upper"] = df["MA20"] + 2 * df["STD20"]
     df["BB_Lower"] = df["MA20"] - 2 * df["STD20"]
     df["Floor_Price"] = df["MA20"] * (1 + ETF_BIAS_THRESHOLD / 100)
     df["Bias20"] = (df["Close"] - df["MA20"]) / df["MA20"] * 100
@@ -81,6 +82,7 @@ def fetch_0050():
         "close": [round(float(x), 2) for x in df_valid["Close"]],
         "ma20": [round(float(x), 2) for x in df_valid["MA20"]],
         "floor": [round(float(x), 2) for x in df_valid["Floor_Price"]],
+        "bb_upper": [round(float(x), 2) for x in df_valid["BB_Upper"]],
         "bb_lower": [round(float(x), 2) for x in df_valid["BB_Lower"]],
         "vol": [round(float(x)) for x in df_valid["Vol_Lots"]],
         "vol_ma20": [round(float(x)) for x in df_valid["Vol_MA20"]],
@@ -327,19 +329,27 @@ def generate_html(etf, chart_data, tw50_rows):
         line: {{ color: '#1e3a5f', width: 2.5 }}, yaxis: 'y2'
       }},
       {{
-        x: chartData.dates, y: chartData.floor, name: '地板線(右軸)', type: 'scatter', mode: 'lines',
-        line: {{ color: '#dc2626', width: 2, dash: 'dash' }}, yaxis: 'y2'
+        x: chartData.dates, y: chartData.ma20, name: '月線 20MA(右軸)', type: 'scatter', mode: 'lines',
+        line: {{ color: '#64748b', width: 1.5, dash: 'dot' }}, yaxis: 'y2', visible: 'legendonly'
+      }},
+      {{
+        x: chartData.dates, y: chartData.bb_upper, name: '布林上軌(右軸)', type: 'scatter', mode: 'lines',
+        line: {{ color: '#16a34a', width: 1.5, dash: 'dashdot' }}, yaxis: 'y2'
       }},
       {{
         x: chartData.dates, y: chartData.bb_lower, name: '布林下軌(右軸)', type: 'scatter', mode: 'lines',
-        line: {{ color: '#7c3aed', width: 1.5, dash: 'dashdot' }}, yaxis: 'y2', visible: 'legendonly'
+        line: {{ color: '#7c3aed', width: 1.5, dash: 'dashdot' }}, yaxis: 'y2'
+      }},
+      {{
+        x: chartData.dates, y: chartData.floor, name: '地板線(右軸)', type: 'scatter', mode: 'lines',
+        line: {{ color: '#dc2626', width: 2, dash: 'dash' }}, yaxis: 'y2'
       }}
     ];
 
     const layout = {{
       margin: {{ l: 55, r: 50, t: 10, b: 40 }},
       hovermode: 'x unified',
-      legend: {{ orientation: 'h', y: -0.18, x: 0.5, xanchor: 'center' }},
+      legend: {{ orientation: 'h', y: -0.22, x: 0.5, xanchor: 'center' }},
       yaxis: {{ title: '成交量(張)', showgrid: false }},
       yaxis2: {{ title: '股價(元)', overlaying: 'y', side: 'right', showgrid: true, gridcolor: '#f1f5f9' }},
       xaxis: {{ tickformat: '%m/%d' }}
