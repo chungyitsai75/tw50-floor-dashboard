@@ -2,8 +2,8 @@ name: Daily Floor Stock Dashboard
 
 on:
   schedule:
-    # UTC 08:30 = 台灣時間 16:30（週一至週五盤後資料最齊全）
-    - cron: "30 8 * * 1-5"
+    # UTC 08:43 = 台灣時間 16:43（週一至週五盤後資料最齊全）
+    - cron: "43 8 * * 1-5"
   workflow_dispatch: # 允許隨時在 GitHub 網頁手動按一下立即更新
 
 permissions:
