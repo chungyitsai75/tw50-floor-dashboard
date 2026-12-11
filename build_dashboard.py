@@ -257,17 +257,43 @@ STOCK_COST_PCT = 0.1425 * 2 + 0.3       # 個股來回成本 %：手續費買賣
 MARKET_MIN_VALID = 30                   # 當天至少要有幾檔個股資料，家數才算數
 
 
-def calc_stock_fwd(df: pd.DataFrame, signal_series: pd.Series, hold: int = STOCK_FWD_HOLD) -> str:
-    """個股：所有訊號日（不含今天）買進後持有 hold 日的勝率／平均（扣成本），附該股任意日平均"""
+STOCK_DIFF_TH = 1.0                     # 跟「隨便買」差距在 ±1% 內算「差不多」
+STOCK_MIN_N = 5                         # 觸發不到 5 次標「樣本少」
+
+
+def calc_stock_fwd(df: pd.DataFrame, signal_series: pd.Series, hold: int = STOCK_FWD_HOLD) -> dict:
+    """個股：所有訊號日（不含今天）買進後抱 hold 日的勝率／平均（扣成本），
+    並和「隨便買」（該股任選一天買進、抱 hold 日的平均）比較，給出結論標籤"""
     fwd = (df["Close"].shift(-hold) / df["Close"] - 1) * 100 - STOCK_COST_PCT
     sig = signal_series.fillna(False).astype(bool)
     sig.iloc[-1] = False
     hit = fwd[sig].dropna()
     base = fwd[df["MA20"].notna()].dropna()
-    base_txt = f"任意日 {base.mean():+.1f}%" if len(base) else "任意日 無資料"
-    if len(hit) == 0:
-        return f"抱{hold}日：無觸發紀錄（{base_txt}）"
-    return f"抱{hold}日：勝率 {(hit > 0).mean() * 100:.0f}%、均報 {hit.mean():+.1f}%（{len(hit)}次｜{base_txt}）"
+    st = {
+        "n": int(len(hit)),
+        "win": round(float((hit > 0).mean() * 100), 0) if len(hit) else None,
+        "avg": round(float(hit.mean()), 1) if len(hit) else None,
+        "base": round(float(base.mean()), 1) if len(base) else None,
+    }
+    if st["n"] == 0:
+        st["tag"] = "沒有紀錄"
+    elif st["n"] < STOCK_MIN_N or st["base"] is None:
+        st["tag"] = "樣本少"
+    elif st["avg"] - st["base"] > STOCK_DIFF_TH:
+        st["tag"] = "優於隨便買"
+    elif st["avg"] - st["base"] < -STOCK_DIFF_TH:
+        st["tag"] = "不如隨便買"
+    else:
+        st["tag"] = "差不多"
+    return st
+
+
+def stock_fwd_text(st: dict) -> str:
+    """Discord 用的一行文字，例：優於隨便買（+7.5% vs 隨便買 +2.9%｜勝率95%｜19次）"""
+    if st["n"] == 0:
+        return f"沒有紀錄（過去 10 年沒發生過）"
+    base = f"{st['base']:+.1f}%" if st["base"] is not None else "無資料"
+    return f"{st['tag']}（{st['avg']:+.1f}% vs 隨便買 {base}｜勝率{st['win']:.0f}%｜{st['n']}次）"
 
 
 def build_market_counts(hit_map: dict, strong_map: dict) -> tuple:
@@ -508,7 +534,6 @@ def fetch_tw50(official_days: set = None):
                 & (df["Vol_Ratio"] >= VOL_MULTIPLIER)
                 & (df["Pct"] > -9.5)
             )
-            win_str = calc_stock_fwd(df, stock_sig)
 
             stock_floor = float(stock_floor_val)
             bias = float(latest["Bias20"])
@@ -526,6 +551,8 @@ def fetch_tw50(official_days: set = None):
                 status, st_key, prio = "👀 僅踩地板", "floor", 2
             else:
                 status, st_key, prio = "❌ 未達標", "normal", 3
+            # 只有踩地板的股票才列統計；未達標的顯示「—」
+            fwd = calc_stock_fwd(df, stock_sig) if is_floor else None
 
             rows.append({
                 "prio": prio,
@@ -540,7 +567,7 @@ def fetch_tw50(official_days: set = None):
                 "bb_pos": round(float(latest["BB_Pos"]), 1),
                 "vol": round(float(latest["Vol_Lots"])),
                 "vol_ratio": round(vol_ratio, 2),
-                "win_str": win_str,
+                "fwd": fwd,
             })
         except Exception:
             failed_tickers.append(f"{code} {name}")
@@ -653,7 +680,7 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       background: #f8fafc; border-left: 4px solid var(--navy); border-radius: 6px;
       padding: 8px 12px; margin-bottom: 12px; font-size: 0.84rem; color: #334155;
     }}
-    .rule-box span {{ display: block; margin: 3px 0; }}
+    .rule-box > span {{ display: block; margin: 3px 0; }}
     .warn-box {{
       background: #fffbeb; border: 1px solid #fde68a; color: #92400e;
       border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 0.84rem;
@@ -672,6 +699,15 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     .kpi-price {{ display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }}
     .kpi-price .kpi-val {{ font-size: 1.6rem; }}
     .up {{ color: #dc2626; }} .down {{ color: #16a34a; }}
+    td.fwd {{ text-align: left; }}
+    th.fwd-th {{ text-align: left; cursor: help; }}
+    th.fwd-th span {{ border-bottom: 1px dotted #94a3b8; }}
+    .fwd-sub {{ font-size: 0.78rem; color: #64748b; margin-top: 2px; }}
+    .tag {{ display: inline-block; font-size: 0.78rem; padding: 1px 8px; border-radius: 6px; }}
+    .tag-good {{ background: #fee2e2; color: #b91c1c; }}
+    .tag-bad {{ background: #dcfce7; color: #15803d; }}
+    .tag-na {{ background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }}
+    .muted {{ color: #94a3b8; }}
     #chart {{ width: 100%; height: 460px; }}
     .controls {{
       display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center;
@@ -803,7 +839,9 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
         <span><strong>全市場恐慌（0050 加碼輔助訊號）：</strong>踩地板 ≥ {PANIC_FLOOR_CNT} 檔，或爆量踩地板 ≥ {PANIC_VOL_CNT} 檔（警戒 {ALERT_FLOOR_CNT} 檔）</span>
         <span><strong>踩地板 ≥{PANIC_FLOOR_CNT} 檔時買 0050（近10年，扣成本）：</strong>{panic_stats_html}</span>
         <span><strong>爆量踩地板 ≥{PANIC_VOL_CNT} 檔時買 0050：</strong>{volpanic_stats_html}</span>
-        <span><strong>個股：</strong>只當參考，不是買進建議。回測顯示個股踩地板後「碰月線出場」賺小賠大，表內改列抱 60 日統計（扣成本 0.585%）。</span>
+        <span><strong>個股：</strong>只當參考，不是買進建議。最後一欄比較「踩地板＋爆量那幾天買進」和「隨便買」，都抱 60 天、扣成本、統計近 10 年。</span>
+        <span><strong>隨便買</strong>＝這檔股票過去 10 年任選一天買進、抱 60 天的平均報酬，代表什麼都不看的一般水準。</span>
+        <span><strong>標籤：</strong><span class="tag tag-good">優於隨便買</span> <span class="tag tag-bad">不如隨便買</span> 差距超過 {STOCK_DIFF_TH:.0f}%　<span class="tag tag-na">差不多</span> 差距 ±{STOCK_DIFF_TH:.0f}% 內　<span class="tag tag-na">樣本少</span> 不到 {STOCK_MIN_N} 次　<span class="tag tag-na">沒有紀錄</span></span>
       </div>
       {failed_html}
       <div class="controls">
@@ -818,7 +856,7 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
             <tr>
               <th>訊號狀態</th><th>代號</th><th>名稱</th><th>收盤價</th>
               <th>漲跌幅</th><th>目前乖離</th><th>專屬地板(滾動250日)</th>
-              <th>布林位階</th><th>成交量(張)</th><th>量比(前20日)</th><th>地板+爆量後抱60日(10年)</th>
+              <th>布林位階</th><th>成交量(張)</th><th>量比(前20日)</th><th class="fwd-th" title="隨便買＝這檔股票過去 10 年任選一天買進、抱 60 天的平均報酬"><span>踩地板後買、抱60日</span></th>
             </tr>
           </thead>
           <tbody id="tw50Body"></tbody>
@@ -1019,6 +1057,17 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       renderTable();
     }}
 
+    // 「踩地板後買、抱60日」欄：先給結論標籤，再附數字（靠左、兩行）
+    function fwdCell(f) {{
+      if (!f) return '<span class="muted">—</span>';
+      const cls = {{'優於隨便買': 'tag-good', '不如隨便買': 'tag-bad'}}[f.tag] || 'tag-na';
+      const sign = v => (v > 0 ? '+' : '') + v.toFixed(1) + '%';
+      const sub = f.n === 0
+        ? '過去 10 年沒發生過'
+        : `均報 ${{sign(f.avg)}}（隨便買 ${{f.base === null ? '無資料' : sign(f.base)}}）｜勝率 ${{f.win.toFixed(0)}}%｜${{f.n}}次`;
+      return `<span class="tag ${{cls}}">${{f.tag}}</span><div class="fwd-sub">${{sub}}</div>`;
+    }}
+
     function renderTable() {{
       const q = document.getElementById('searchBox').value.trim().toLowerCase();
       const tbody = document.getElementById('tw50Body');
@@ -1035,7 +1084,7 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
           <td>${{r.close.toFixed(2)}}</td><td>${{r.pct > 0 ? '+' : ''}}${{r.pct.toFixed(2)}}%</td>
           <td>${{r.bias.toFixed(2)}}%</td><td>${{r.floor.toFixed(2)}}%</td>
           <td>${{r.bb_pos.toFixed(1)}}</td><td>${{r.vol.toLocaleString()}}</td>
-          <td>${{r.vol_ratio.toFixed(2)}}x</td><td>${{r.win_str}}</td>
+          <td>${{r.vol_ratio.toFixed(2)}}x</td><td class="fwd">${{fwdCell(r.fwd)}}</td>
         </tr>`;
       }}).join('');
     }}
