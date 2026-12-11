@@ -26,21 +26,6 @@ LIVE_QUOTE_URL = "https://tw50-quote.chungyitsai75.workers.dev/"            # Cl
 MIN_SAMPLES = 5                # 個股勝率最低樣本數（與 config.yaml「最低樣本數」一致）
 
 # 元大 API 失敗時的備份名單（與 floor_alert.py 一致，共 50 檔）
-TW50_BACKUP = {
-    "2330.TW": "台積電", "2317.TW": "鴻海", "2454.TW": "聯發科", "2308.TW": "台達電",
-    "2382.TW": "廣達", "2881.TW": "富邦金", "2882.TW": "國泰金", "2891.TW": "中信金",
-    "3711.TW": "日月光投控", "2303.TW": "聯電", "2412.TW": "中華電", "2886.TW": "兆豐金",
-    "2884.TW": "玉山金", "2357.TW": "華碩", "3231.TW": "緯創", "2345.TW": "智邦",
-    "2885.TW": "元大金", "2892.TW": "第一金", "5880.TW": "合庫金", "2880.TW": "華南金",
-    "1216.TW": "統一", "2301.TW": "光寶科", "2327.TW": "國巨", "2395.TW": "研華",
-    "3008.TW": "大立光", "3045.TW": "台灣大", "4904.TW": "遠傳", "2603.TW": "長榮",
-    "2609.TW": "陽明", "2883.TW": "凱基金", "2887.TW": "台新金", "2890.TW": "永豐金",
-    "5871.TW": "中租-KY", "5876.TW": "上海商銀", "6669.TW": "緯穎", "3017.TW": "奇鋐",
-    "1301.TW": "台塑", "1303.TW": "南亞", "1326.TW": "台化", "1101.TW": "台泥",
-    "4938.TW": "和碩", "2376.TW": "技嘉", "2383.TW": "台光電", "2360.TW": "致茂",
-    "2408.TW": "南亞科", "7769.TW": "鴻勁", "2368.TW": "金像電", "2344.TW": "華邦電",
-    "3037.TW": "欣興", "6446.TW": "藥華藥"
-}
 # ====================================================================================
 
 # ================= 證交所官方資料補缺（floor_alert.py 與 build_dashboard.py 共用，兩邊內容一致） =================
@@ -160,6 +145,110 @@ def find_missing_days(index, official_days: set = None, lookback: int = 10) -> l
     return sorted(d for d in expected if d not in have)
 # ==============================================================================================================
 
+# ================= 台灣 50 成分股名單（floor_alert.py 與 build_dashboard.py 共用，兩邊內容一致） =================
+# 1. 優先抓元大投信官方「0050 每日持股」；2. 失敗才用內建名單，並自動套用已公布的定期審核調整；
+# 3. 內建名單超過下一次定期審核生效日還沒更新，回傳過期警告（儀表板與 Discord 會顯示）。
+YUANTA_PCF_URL = (
+    "https://etfapi.yuantaetfs.com/ectranslation/api/bridge?APIType=ETFAPI&CompanyName=YUANTAFUNDS"
+    "&FuncId=PCF%2FDaily&AppName=ETF&Device=3&Platform=ETF&ticker=0050"
+)
+BACKUP_LIST_DATE = "2026-12-11"   # 內建名單核對日（元大官方持股，與 ToAlpha 交叉比對一致）
+BACKUP_TW50_TICKERS = {
+    "2330.TW": "台積電", "2454.TW": "聯發科", "2317.TW": "鴻海", "2308.TW": "台達電",
+    "3711.TW": "日月光投控", "1303.TW": "南亞", "2383.TW": "台光電", "2891.TW": "中信金",
+    "2881.TW": "富邦金", "2303.TW": "聯電", "2882.TW": "國泰金", "3037.TW": "欣興",
+    "2345.TW": "智邦", "3017.TW": "奇鋐", "2887.TW": "台新新光金", "2382.TW": "廣達",
+    "2885.TW": "元大金", "2412.TW": "中華電", "2884.TW": "玉山金", "2886.TW": "兆豐金",
+    "2327.TW": "國巨", "2357.TW": "華碩", "2890.TW": "永豐金", "3443.TW": "創意",
+    "2883.TW": "凱基金", "3231.TW": "緯創", "6669.TW": "緯穎", "3653.TW": "健策",
+    "6446.TW": "藥華藥", "2892.TW": "第一金", "1216.TW": "統一", "2408.TW": "南亞科",
+    "2301.TW": "光寶科", "2880.TW": "華南金", "2360.TW": "致茂", "3008.TW": "大立光",
+    "2059.TW": "川湖", "2344.TW": "華邦電", "2395.TW": "研華", "2603.TW": "長榮",
+    "5880.TW": "合庫金", "4958.TW": "臻鼎-KY", "3665.TW": "貿聯-KY", "2368.TW": "金像電",
+    "2449.TW": "京元電子", "4904.TW": "遠傳", "3045.TW": "台灣大", "7769.TW": "鴻勁",
+    "8046.TW": "南電", "6505.TW": "台塑化",
+}
+# 已公布、但還沒反映在內建名單的定期審核：(生效日：當天收盤後生效, 加入, 剔除)
+TW50_PENDING_CHANGES = [
+    ("2026-12-18", {"1301.TW": "台塑"}, ["2449.TW"]),
+]
+
+
+def _third_friday(y: int, m: int) -> pd.Timestamp:
+    first = pd.Timestamp(y, m, 1)
+    return first + pd.Timedelta(days=(4 - first.weekday()) % 7 + 14)
+
+
+def _next_review_after(d: pd.Timestamp) -> pd.Timestamp:
+    """d 之後的下一次定期審核生效日（3／6／9／12 月第三個週五）"""
+    y, m = d.year, d.month
+    for _ in range(5):
+        if m in (3, 6, 9, 12) and _third_friday(y, m) > d:
+            return _third_friday(y, m)
+        m += 1
+        if m > 12:
+            y, m = y + 1, 1
+    return _third_friday(y, m)
+
+
+def _tw_today() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
+
+
+def backup_tw50_list(today: pd.Timestamp = None) -> tuple:
+    """內建名單 ＋ 已生效的調整；回傳 (名單, 說明, 過期警告)"""
+    today = today or _tw_today()
+    tickers = dict(BACKUP_TW50_TICKERS)
+    base = pd.Timestamp(BACKUP_LIST_DATE)
+    applied = []
+    for eff, add, remove in TW50_PENDING_CHANGES:
+        eff_d = pd.Timestamp(eff)
+        if today > eff_d:               # 生效日收盤後才換，所以要過了生效日當天
+            for t in remove:
+                tickers.pop(t, None)
+            tickers.update(add)
+            applied.append(eff_d.strftime("%m/%d"))
+            base = max(base, eff_d)
+    # 「下一次審核」要從已知的最後一次調整往後算（已公布的調整本身不算過期）
+    known_last = max([pd.Timestamp(BACKUP_LIST_DATE)] + [pd.Timestamp(e) for e, _, _ in TW50_PENDING_CHANGES])
+    nxt = _next_review_after(known_last)
+    label = f"內建名單（{BACKUP_LIST_DATE} 核對" + (f"，已套用 {'、'.join(applied)} 調整" if applied else "") + f"，{len(tickers)}檔）"
+    warn = ""
+    if today > nxt:
+        warn = f"成分股名單可能過期：已過 {nxt.strftime('%Y/%m/%d')} 定期調整，請更新程式內建名單"
+    return tickers, label, warn
+
+
+def fetch_tw50_list() -> tuple:
+    """回傳 (名單 dict, 來源說明, 過期警告字串；沒問題時為空字串)"""
+    try:
+        req = _twse_urlreq.Request(YUANTA_PCF_URL, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json"})
+        with _twse_urlreq.urlopen(req, timeout=15) as resp:
+            js = json.loads(resp.read().decode("utf-8"))
+        rows = (js.get("FundWeights") or {}).get("StockWeights") or []
+        tickers = {}
+        for r in rows:
+            code = str(r.get("code") or "").strip()
+            name = str(r.get("name") or "").strip().rstrip("*")
+            if code.isdigit() and len(code) == 4 and name:
+                tickers[f"{code}.TW"] = name
+        trandate = str((js.get("PCF") or {}).get("trandate") or "")
+        if 45 <= len(tickers) <= 55:
+            d = pd.Timestamp(trandate) if len(trandate) == 8 else None
+            label = f"元大官方持股（{d.strftime('%Y/%m/%d') if d is not None else '日期不明'}，{len(tickers)}檔）"
+            warn = ""
+            if d is not None and (_tw_today() - d).days > 10:
+                warn = f"元大持股資料停在 {d.strftime('%Y/%m/%d')}，名單可能不是最新"
+            print(f"✅ 成分股：{label}")
+            return tickers, label, warn
+        print(f"⚠️ 元大持股筆數異常（{len(tickers)} 檔），改用內建名單")
+    except Exception as e:
+        print(f"⚠️ 元大持股抓取失敗（{e}），改用內建名單")
+    tickers, label, warn = backup_tw50_list()
+    print(f"ℹ️ 成分股：{label}" + (f"｜⚠️ {warn}" if warn else ""))
+    return tickers, label, warn
+# =====================================================================================================
+
 
 def calc_win_rate(
     df: pd.DataFrame,
@@ -223,30 +312,6 @@ def calc_fwd_stats(df: pd.DataFrame, signal_series: pd.Series, holds: list = ETF
                 f"（{len(hit)}天｜{base_txt}）"
             )
     return "\n".join(lines)
-
-
-def get_tw50_constituents():
-    """優先從元大投信 API 抓取最新 0050 成分股（相容 dict/list 與大小寫欄位），失敗退回備份名單"""
-    url = "https://www.yuantaetfs.com/api/StkWeights?date=&fundid=1066"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            raw = json.loads(resp.read().decode("utf-8"))
-
-        items = raw.get("data") or raw.get("Data") or [] if isinstance(raw, dict) else raw
-        tickers = {}
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            code = str(item.get("code") or item.get("Code") or item.get("CODE") or "").strip()
-            name = str(item.get("name") or item.get("Name") or item.get("NAME") or "").strip()
-            if code.isdigit() and len(code) == 4 and name:
-                tickers[f"{code}.TW"] = name
-        if len(tickers) >= 40:
-            return tickers, "元大投信 API（即時）"
-    except Exception as e:
-        print(f"⚠️ 元大 API 抓取失敗，改用備份名單：{e}")
-    return TW50_BACKUP, "內建備份名單（API 暫時無法連線）"
 
 
 def fetch_0050():
@@ -384,7 +449,7 @@ def fetch_0050():
 
 
 def fetch_tw50(official_days: set = None):
-    tw50_dict, source_label = get_tw50_constituents()
+    tw50_dict, source_label, list_warn = fetch_tw50_list()
     tickers_list = list(tw50_dict.keys())
     data = yf.download(
         tickers_list, period=STOCK_SCAN_PERIOD, interval="1d",
@@ -479,10 +544,10 @@ def fetch_tw50(official_days: set = None):
             continue
 
     rows.sort(key=lambda x: (x["prio"], -x["vol_ratio"]))
-    return rows, failed_tickers, source_label, stock_missing_str
+    return rows, failed_tickers, source_label, stock_missing_str, list_warn
 
 
-def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str=""):
+def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str="", list_warn=""):
     tw_tz = timezone(timedelta(hours=8))
     now_tw = datetime.now(tw_tz)
     updated_at = now_tw.strftime("%Y-%m-%d %H:%M (台北時間)")
@@ -508,6 +573,8 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     data_warn_html = ""
     if etf["missing_str"]:
         data_warn_html += f'<div class="warn-box">⚠️ 0050 資料缺 {etf["missing_str"]}，以下數值可能不準。</div>'
+    if list_warn:
+        data_warn_html += f'<div class="warn-box">⚠️ {list_warn}</div>'
     if stock_missing_str:
         data_warn_html += f'<div class="warn-box">⚠️ 個股資料缺 {stock_missing_str}，個股判斷可能不準。</div>'
 
@@ -971,8 +1038,8 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
 
 def main():
     etf, chart_data = fetch_0050()
-    tw50_rows, failed_tickers, source_label, stock_missing_str = fetch_tw50(etf["official_days"])
-    generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str)
+    tw50_rows, failed_tickers, source_label, stock_missing_str, list_warn = fetch_tw50(etf["official_days"])
+    generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str, list_warn)
 
 
 if __name__ == "__main__":
