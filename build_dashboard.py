@@ -324,6 +324,9 @@ def fetch_0050():
             status_text, status_cls = "⚠️ 疑似跌停，今日暫緩", "badge-amber"
         else:
             status_text, status_cls = f"🟢 適合加碼（地板+下軌+{VOL_MULTIPLIER}倍爆量，建議分批）", "badge-green"
+    elif is_bias_hit and is_bb_hit and not is_limit_down:
+        # 與 floor_alert.py 一致：到加碼價但量不足，只提醒
+        status_text, status_cls = f"🟡 已到加碼價，等待爆量確認（量比 {vol_ratio:.2f}x，需 ≥ {VOL_MULTIPLIER}x；未爆量歷史短期偏弱）", "badge-amber"
     elif is_bias_hit and is_vol_trial:
         if is_limit_down:
             status_text, status_cls = "⚠️ 疑似跌停，今日暫緩", "badge-amber"
