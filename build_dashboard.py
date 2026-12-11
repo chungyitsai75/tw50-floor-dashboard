@@ -598,6 +598,12 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     .controls {{
       display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center;
     }}
+    .range-bar {{ display: flex; gap: 6px; margin: 0 0 6px; flex-wrap: wrap; }}
+    .rbtn {{
+      border: 1px solid var(--border); background: #f1f5f9; color: var(--text);
+      padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 0.82rem;
+    }}
+    .rbtn.active {{ background: var(--navy); color: #fff; border-color: var(--navy); }}
     .btn {{
       border: 1px solid var(--border); background: #fff; color: var(--text);
       padding: 6px 12px; border-radius: 20px; cursor: pointer; font-size: 0.85rem; font-weight: 600;
@@ -702,6 +708,12 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     <!-- 雙軸互動圖表（紅 ▲ 加碼訊號 + 橘 ● 注意） -->
     <div class="card">
       <div class="card-title">📈 0050 量價雙軸圖 & 歷史買點（近 5 年：紅 ▲ 加碼 {etf['extreme_count_5y']} 天 ｜ 橘 ● 注意 {etf['trial_count_5y']} 天）</div>
+      <div class="range-bar">
+        <button class="rbtn" data-m="3" onclick="setRange(3, this)">3個月</button>
+        <button class="rbtn active" data-m="12" onclick="setRange(12, this)">1年</button>
+        <button class="rbtn" data-m="36" onclick="setRange(36, this)">3年</button>
+        <button class="rbtn" data-m="0" onclick="setRange(0, this)">全部5年</button>
+      </div>
       <div id="chart"></div>
     </div>
 
@@ -874,26 +886,50 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     ];
 
     const layout = {{
-      margin: {{ l: 55, r: 50, t: 35, b: 40 }},
+      margin: {{ l: 55, r: 50, t: 10, b: 40 }},
       hovermode: 'x unified',
       legend: {{ orientation: 'h', y: -0.24, x: 0.5, xanchor: 'center' }},
       yaxis: {{ title: '成交量(張)', showgrid: false }},
       yaxis2: {{ title: '股價(元)', overlaying: 'y', side: 'right', showgrid: true, gridcolor: '#f1f5f9' }},
       xaxis: {{
         tickformat: '%Y/%m',
-        range: [defaultStart, defaultEnd],
-        rangeselector: {{
-          buttons: [
-            {{ count: 3, label: '3個月', step: 'month', stepmode: 'backward' }},
-            {{ count: 1, label: '1年', step: 'year', stepmode: 'backward' }},
-            {{ count: 3, label: '3年', step: 'year', stepmode: 'backward' }},
-            {{ step: 'all', label: '全部5年' }}
-          ]
-        }}
+        range: [defaultStart, defaultEnd]
       }}
     }};
 
     Plotly.newPlot('chart', traces, layout, {{ responsive: true, displayModeBar: false }});
+
+    // ===== 時間區間按鈕：一律以「最後一個交易日」為終點往回推，按幾次、什麼順序都一樣 =====
+    // 同時依可見區間重新縮放左右兩個 Y 軸，短區間也看得清楚
+    function setRange(months, btn) {{
+      const dates = chartData.dates;
+      const last = dates[dates.length - 1];
+      let startIdx = 0;
+      if (months > 0) {{
+        const d = new Date(last + 'T00:00:00Z');
+        d.setUTCMonth(d.getUTCMonth() - months);
+        const startStr = d.toISOString().slice(0, 10);
+        startIdx = dates.findIndex(x => x >= startStr);
+        if (startIdx < 0) startIdx = 0;
+      }}
+      const pad = new Date(last + 'T00:00:00Z'); pad.setUTCDate(pad.getUTCDate() + 2);
+      const xr = [dates[startIdx], pad.toISOString().slice(0, 10)];
+
+      const sl = a => a.slice(startIdx);
+      const prices = [].concat(sl(chartData.close), sl(chartData.bb_upper), sl(chartData.bb_lower), sl(chartData.floor))
+                       .filter(v => typeof v === 'number' && isFinite(v));
+      const pMin = Math.min(...prices), pMax = Math.max(...prices), pPad = (pMax - pMin) * 0.06 || 1;
+      const vMax = Math.max(...sl(chartData.vol).filter(v => isFinite(v)));
+
+      Plotly.relayout('chart', {{
+        'xaxis.range': xr,
+        'yaxis2.range': [pMin - pPad, pMax + pPad],
+        'yaxis.range': [0, vMax * 1.1],
+        'xaxis.tickformat': (months > 0 && months <= 3) ? '%m/%d' : '%Y/%m',
+      }});
+      document.querySelectorAll('.rbtn').forEach(b => b.classList.toggle('active', b === btn));
+    }}
+    setRange(12, document.querySelector('.rbtn[data-m="12"]'));
 
     function filterTable(key, btn) {{
       currentFilter = key;
