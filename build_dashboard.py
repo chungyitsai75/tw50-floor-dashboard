@@ -13,19 +13,17 @@ ETF_BB_POS_THRESHOLD = -10.0   # 0050 布林位階門檻 (-10 代表下軌)
 VOL_MULTIPLIER = 2.0           # 紅 ▲ 加碼訊號：爆量倍數門檻 (前 20 日均量的 2.0 倍)
 TRIAL_VOL_MULTIPLIER = 1.5     # 橘 ● 注意：出量倍數門檻 (前 20 日均量的 1.5 倍)
 ETF_PERIOD = "10y"             # 0050 回測期間（與 floor_alert.py 一致）
-STOCK_SCAN_PERIOD = "5y"       # 個股回測期間（與 floor_alert.py 一致）
+STOCK_SCAN_PERIOD = "10y"      # 個股資料期間（與 floor_alert.py 的 STOCK_PERIOD 一致）
 STOCK_ROLLING_DAYS = 250       # 個股地板線滾動天數（含當天，與 floor_alert.py 一致）
 MIN_NEG_SAMPLES = 20           # 個股負乖離最低樣本數（與 floor_alert.py 一致）
 QUANTILE_LEVEL = 0.05          # 純負乖離第 5 百分位數 (即第 95% 極端負乖離)
-MAX_HOLD_DAYS = 30             # 個股勝率回測：持有交易日上限（與 floor_alert.py 一致）
-STOP_LOSS_PCT = -12.0          # 個股勝率回測：停損門檻 %（與 floor_alert.py 一致）
 ETF_FWD_HOLDS = [60, 120]      # 0050 訊號統計：訊號日買進後持有的交易日數（與 floor_alert.py 一致）
 COST_PCT = 0.1425 * 2 + 0.1    # 0050 統計扣除的來回成本 %（與 floor_alert.py 一致）
-MIN_BUY_WIN = 70.0             # 個股標記「可買」的最低勝率 %（與 config.yaml「最低可買勝率」一致）
+ALERT_FLOOR_CNT = 10           # 警戒地板家數（與 config.yaml 一致）
+PANIC_FLOOR_CNT = 15           # 恐慌地板家數（與 config.yaml 一致）
+PANIC_VOL_CNT = 5              # 恐慌爆量家數：爆量踩地板 ≥ 此家數（與 config.yaml 一致）
 LIVE_QUOTE_URL = "https://tw50-quote.chungyitsai75.workers.dev/"            # Cloudflare Worker 網址（盤中即時報價用）；留空則不顯示即時區塊
-MIN_SAMPLES = 5                # 個股勝率最低樣本數（與 config.yaml「最低樣本數」一致）
 
-# 元大 API 失敗時的備份名單（與 floor_alert.py 一致，共 50 檔）
 # ====================================================================================
 
 # ================= 證交所官方資料補缺（floor_alert.py 與 build_dashboard.py 共用，兩邊內容一致） =================
@@ -250,48 +248,51 @@ def fetch_tw50_list() -> tuple:
 # =====================================================================================================
 
 
-def calc_win_rate(
-    df: pd.DataFrame,
-    signal_series: pd.Series,
-    max_hold: int = MAX_HOLD_DAYS,
-    stop_loss: float = STOP_LOSS_PCT,
-) -> tuple[str, float | None, int]:
-    """與 floor_alert.py 完全一致的歷史勝率計算（月線出場 / -12% 停損 / 30 交易日上限）"""
-    hist = df.iloc[:-1]
-    closes = hist["Close"].values
-    ma20 = hist["MA20"].values
-    sigs = signal_series.iloc[:-1].fillna(False).values
-    n = len(hist)
+# ================= 個股 60 日統計＋全市場恐慌訊號（floor_alert.py 與 build_dashboard.py 共用，兩邊內容一致） =================
+# 回測結論（backtest_tw50.py / backtest_floorcount.py，2017~2026）：
+#   個股踩地板後「月線出場」勝率看似高、實際賺小賠大，因此個股不再標「可買」，只提供抱 60 日統計參考；
+#   真正有用的是「很多檔同時踩地板」＝全市場恐慌，當作 0050 分批加碼的輔助訊號。
+STOCK_FWD_HOLD = 60                     # 個股統計：訊號日買進後持有的交易日數
+STOCK_COST_PCT = 0.1425 * 2 + 0.3       # 個股來回成本 %：手續費買賣各 0.1425% + 證交稅 0.3%
+MARKET_MIN_VALID = 30                   # 當天至少要有幾檔個股資料，家數才算數
 
-    rets = []
-    i = 0
-    while i < n - 1:
-        if sigs[i]:
-            entry = closes[i]
-            if pd.isna(entry) or entry <= 0:
-                i += 1
-                continue
-            exit_idx = min(i + max_hold, n - 1)
-            for j in range(i + 1, min(i + max_hold + 1, n)):
-                cur_ret = (closes[j] / entry - 1) * 100
-                if cur_ret <= stop_loss:
-                    exit_idx = j
-                    break
-                if not pd.isna(ma20[j]) and closes[j] >= ma20[j]:
-                    exit_idx = j
-                    break
-            rets.append((closes[exit_idx] / entry - 1) * 100)
-            i = exit_idx + 1
-        else:
-            i += 1
 
-    cnt = len(rets)
-    if cnt == 0:
-        return "無觸發紀錄", None, 0
-    win_pct = sum(r > 0 for r in rets) / cnt * 100
-    cheng = round(win_pct / 10, 1)
-    avg_ret = float(np.mean(rets))
-    return f"約 {cheng} 成 ({cnt}次, 均報 {avg_ret:+.1f}%)", win_pct, cnt
+def calc_stock_fwd(df: pd.DataFrame, signal_series: pd.Series, hold: int = STOCK_FWD_HOLD) -> str:
+    """個股：所有訊號日（不含今天）買進後持有 hold 日的勝率／平均（扣成本），附該股任意日平均"""
+    fwd = (df["Close"].shift(-hold) / df["Close"] - 1) * 100 - STOCK_COST_PCT
+    sig = signal_series.fillna(False).astype(bool)
+    sig.iloc[-1] = False
+    hit = fwd[sig].dropna()
+    base = fwd[df["MA20"].notna()].dropna()
+    base_txt = f"任意日 {base.mean():+.1f}%" if len(base) else "任意日 無資料"
+    if len(hit) == 0:
+        return f"抱{hold}日：無觸發紀錄（{base_txt}）"
+    return f"抱{hold}日：勝率 {(hit > 0).mean() * 100:.0f}%、均報 {hit.mean():+.1f}%（{len(hit)}次｜{base_txt}）"
+
+
+def build_market_counts(hit_map: dict, strong_map: dict) -> tuple:
+    """把每檔個股的「踩地板／爆量踩地板」布林序列加總成每天家數；有效檔數不足的日子設為 0"""
+    if not hit_map:
+        empty = pd.Series(dtype=float)
+        return empty, empty
+    hit_df = pd.DataFrame(hit_map).sort_index()
+    valid = hit_df.notna().sum(axis=1)
+    hit_cnt = hit_df.fillna(False).astype(bool).sum(axis=1).where(valid >= MARKET_MIN_VALID, 0)
+    strong_cnt = (pd.DataFrame(strong_map).reindex(hit_df.index).fillna(False).astype(bool)
+                  .sum(axis=1).where(valid >= MARKET_MIN_VALID, 0))
+    return hit_cnt, strong_cnt
+
+
+def market_signal_stats(etf_df: pd.DataFrame, hit_cnt: pd.Series, strong_cnt: pd.Series,
+                        panic_cnt: int, panic_vol_cnt: int) -> tuple:
+    """0050 在「踩地板 ≥ 恐慌家數」與「爆量踩地板 ≥ 爆量恐慌家數」那些天買進的歷史表現"""
+    if hit_cnt.empty:
+        return "無資料", "無資料"
+    idx = etf_df.index
+    panic_sig = (hit_cnt.reindex(idx).fillna(0) >= panic_cnt)
+    vol_sig = (strong_cnt.reindex(idx).fillna(0) >= panic_vol_cnt)
+    return calc_fwd_stats(etf_df, panic_sig), calc_fwd_stats(etf_df, vol_sig)
+# ==============================================================================================================================
 
 
 def calc_fwd_stats(df: pd.DataFrame, signal_series: pd.Series, holds: list = ETF_FWD_HOLDS) -> str:
@@ -440,6 +441,7 @@ def fetch_0050():
         "trial_win_str": trial_win_str,
         "data_note": data_note,
         "missing_str": missing_str,
+        "df": df,                        # 算全市場恐慌訊號的歷史表現用
         "official_days": official_days if twse_ok else None,
         # 盤中即時估算用：最近 20 天收盤（含日期），網頁端用「前 19 天 + 即時價」估今天月線
         "recent_closes": [round(float(x), 4) for x in df["Close"].dropna().tail(20)],
@@ -460,6 +462,7 @@ def fetch_tw50(official_days: set = None):
 
     rows = []
     failed_tickers = []
+    hit_map, strong_map = {}, {}     # 每檔每天是否踩地板／爆量踩地板（算全市場家數歷史用）
 
     for ticker in tickers_list:
         code = ticker.replace(".TW", "")
@@ -488,6 +491,10 @@ def fetch_tw50(official_days: set = None):
                 .rolling(window=STOCK_ROLLING_DAYS, min_periods=MIN_NEG_SAMPLES)
                 .quantile(QUANTILE_LEVEL)
             )
+            floor_valid = rolling_floor.notna()
+            on_floor = df["Bias20"] <= rolling_floor
+            hit_map[ticker] = on_floor.where(floor_valid)
+            strong_map[ticker] = (on_floor & (df["Vol_Ratio"] >= VOL_MULTIPLIER)).where(floor_valid)
 
             latest = df.iloc[-1]
             stock_floor_val = rolling_floor.iloc[-1]
@@ -495,13 +502,13 @@ def fetch_tw50(official_days: set = None):
                 failed_tickers.append(f"{code} {name} (最新指標缺值)")
                 continue
 
-            # 個股近 5 年勝率回測（地板線 + 爆量 + 未跌停）
+            # 個股參考統計：過去所有「地板＋爆量（未跌停）」日買進、抱 60 日的表現（與 floor_alert.py 一致）
             stock_sig = (
                 (df["Bias20"] <= rolling_floor)
                 & (df["Vol_Ratio"] >= VOL_MULTIPLIER)
                 & (df["Pct"] > -9.5)
             )
-            win_str, win_pct, sample_cnt = calc_win_rate(df, stock_sig)
+            win_str = calc_stock_fwd(df, stock_sig)
 
             stock_floor = float(stock_floor_val)
             bias = float(latest["Bias20"])
@@ -514,11 +521,7 @@ def fetch_tw50(official_days: set = None):
             if is_floor and is_limit_down:
                 status, st_key, prio = "⚠️ 跌停勿買", "floor", 2
             elif is_floor and is_vol:
-                # 維持可買排最前面，方便網頁快速瀏覽
-                if win_pct is not None and sample_cnt >= MIN_SAMPLES and win_pct >= MIN_BUY_WIN:
-                    status, st_key, prio = "🟢 可買（地板+爆量）", "strong", 0
-                else:
-                    status, st_key, prio = "🟡 觀察（地板+爆量）", "strong", 1
+                status, st_key, prio = "🔥 地板+爆量（參考）", "strong", 1
             elif is_floor:
                 status, st_key, prio = "👀 僅踩地板", "floor", 2
             else:
@@ -544,10 +547,13 @@ def fetch_tw50(official_days: set = None):
             continue
 
     rows.sort(key=lambda x: (x["prio"], -x["vol_ratio"]))
-    return rows, failed_tickers, source_label, stock_missing_str, list_warn
+    hit_cnt, strong_cnt = build_market_counts(hit_map, strong_map)
+    market = {"hit_cnt": hit_cnt, "strong_cnt": strong_cnt}
+    return rows, failed_tickers, source_label, stock_missing_str, list_warn, market
 
 
-def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str="", list_warn=""):
+def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str="", list_warn="",
+                  panic_stats="無資料", volpanic_stats="無資料"):
     tw_tz = timezone(timedelta(hours=8))
     now_tw = datetime.now(tw_tz)
     updated_at = now_tw.strftime("%Y-%m-%d %H:%M (台北時間)")
@@ -559,16 +565,21 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     }.get(os.environ.get("GITHUB_EVENT_NAME", ""), "本機執行")
 
     strong_cnt = sum(1 for r in tw50_rows if r["st_key"] == "strong")
-    buyable_cnt = sum(1 for r in tw50_rows if r["prio"] == 0)
     floor_cnt = sum(1 for r in tw50_rows if r["st_key"] == "floor")
     total_hit = strong_cnt + floor_cnt
+    # 爆量踩地板家數（含跌停的爆量股，與 floor_alert.py 的 strong_hit 一致）
+    vol_hit = sum(1 for r in tw50_rows if r["st_key"] != "normal" and r["vol_ratio"] >= VOL_MULTIPLIER)
 
-    if total_hit >= 10:
-        panic_text, panic_cls = f"🚨 全市場恐慌反彈區（{total_hit} 檔踩地板）", "badge-red"
-    elif total_hit >= 5:
+    market_panic = (total_hit >= PANIC_FLOOR_CNT or vol_hit >= PANIC_VOL_CNT) and not stock_missing_str
+    if market_panic:
+        panic_text, panic_cls = (f"🚨 全市場恐慌：0050 分批加碼輔助訊號（踩地板 {total_hit} 檔／爆量 {vol_hit} 檔）", "badge-red")
+    elif total_hit >= ALERT_FLOOR_CNT:
         panic_text, panic_cls = f"⚠️ 局部修正警戒（{total_hit} 檔踩地板）", "badge-amber"
     else:
         panic_text, panic_cls = f"✅ 市場情緒平穩（{total_hit} 檔踩地板）", "badge-green"
+    br = "<br/>"
+    panic_stats_html = panic_stats.replace(chr(10), br)
+    volpanic_stats_html = volpanic_stats.replace(chr(10), br)
 
     data_warn_html = ""
     if etf["missing_str"]:
@@ -642,7 +653,7 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       background: #f8fafc; border-left: 4px solid var(--navy); border-radius: 6px;
       padding: 8px 12px; margin-bottom: 12px; font-size: 0.84rem; color: #334155;
     }}
-    .rule-box span {{ display: inline-block; margin-right: 14px; }}
+    .rule-box span {{ display: block; margin: 3px 0; }}
     .warn-box {{
       background: #fffbeb; border: 1px solid #fde68a; color: #92400e;
       border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 0.84rem;
@@ -787,9 +798,12 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     <!-- 台灣 50 掃描表 -->
     <div class="card">
       <div class="card-title">🔍 台灣 50 成分股地板與量能掃描（成功 {len(tw50_rows)} 檔 ｜ 名單來源：{source_label}）</div>
-      <div class="badge {panic_cls}">{panic_text} ｜ 爆量達標 {strong_cnt} 檔 ｜ 可買 {buyable_cnt} 檔</div>
+      <div class="badge {panic_cls}">{panic_text} ｜ 爆量踩地板 {vol_hit} 檔</div>
       <div class="rule-box">
-        <span><strong>個股「可買」條件：</strong>踩專屬地板 + 爆量 ≥ {VOL_MULTIPLIER}x + 5年勝率 ≥ {MIN_BUY_WIN:.0f}% 且樣本 ≥ {MIN_SAMPLES} 次（未跌停）</span>
+        <span><strong>全市場恐慌（0050 加碼輔助訊號）：</strong>踩地板 ≥ {PANIC_FLOOR_CNT} 檔，或爆量踩地板 ≥ {PANIC_VOL_CNT} 檔（警戒 {ALERT_FLOOR_CNT} 檔）</span>
+        <span><strong>踩地板 ≥{PANIC_FLOOR_CNT} 檔時買 0050（近10年，扣成本）：</strong>{panic_stats_html}</span>
+        <span><strong>爆量踩地板 ≥{PANIC_VOL_CNT} 檔時買 0050：</strong>{volpanic_stats_html}</span>
+        <span><strong>個股：</strong>只當參考，不是買進建議。回測顯示個股踩地板後「碰月線出場」賺小賠大，表內改列抱 60 日統計（扣成本 0.585%）。</span>
       </div>
       {failed_html}
       <div class="controls">
@@ -804,7 +818,7 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
             <tr>
               <th>訊號狀態</th><th>代號</th><th>名稱</th><th>收盤價</th>
               <th>漲跌幅</th><th>目前乖離</th><th>專屬地板(滾動250日)</th>
-              <th>布林位階</th><th>成交量(張)</th><th>量比(前20日)</th><th>歷史勝率(5年)</th>
+              <th>布林位階</th><th>成交量(張)</th><th>量比(前20日)</th><th>地板+爆量後抱60日(10年)</th>
             </tr>
           </thead>
           <tbody id="tw50Body"></tbody>
@@ -1038,8 +1052,12 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
 
 def main():
     etf, chart_data = fetch_0050()
-    tw50_rows, failed_tickers, source_label, stock_missing_str, list_warn = fetch_tw50(etf["official_days"])
-    generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str, list_warn)
+    tw50_rows, failed_tickers, source_label, stock_missing_str, list_warn, market = fetch_tw50(etf["official_days"])
+    panic_stats, volpanic_stats = market_signal_stats(
+        etf["df"], market["hit_cnt"], market["strong_cnt"], PANIC_FLOOR_CNT, PANIC_VOL_CNT
+    )
+    generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str, list_warn,
+                  panic_stats, volpanic_stats)
 
 
 if __name__ == "__main__":
