@@ -1,4 +1,5 @@
 import json
+import os
 import urllib.request
 from datetime import datetime, timezone, timedelta
 import numpy as np
@@ -347,7 +348,14 @@ def fetch_tw50():
 
 def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label):
     tw_tz = timezone(timedelta(hours=8))
-    updated_at = datetime.now(tw_tz).strftime("%Y-%m-%d %H:%M (台北時間)")
+    now_tw = datetime.now(tw_tz)
+    updated_at = now_tw.strftime("%Y-%m-%d %H:%M (台北時間)")
+    updated_short = now_tw.strftime("%m/%d %H:%M")
+    # GitHub Actions 會提供觸發來源：schedule = 排程自動、workflow_dispatch = 手動按的
+    trigger_label = {
+        "schedule": "排程自動",
+        "workflow_dispatch": "手動執行",
+    }.get(os.environ.get("GITHUB_EVENT_NAME", ""), "本機執行")
 
     strong_cnt = sum(1 for r in tw50_rows if r["st_key"] == "strong")
     buyable_cnt = sum(1 for r in tw50_rows if r["prio"] == 0)
@@ -391,6 +399,12 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label):
     }}
     header h1 {{ margin: 0; font-size: 1.3rem; }}
     header p {{ margin: 4px 0 0; font-size: 0.85rem; opacity: 0.85; }}
+    .fresh-bar {{
+      margin: 0 0 12px; padding: 10px 14px; border-radius: 10px;
+      font-size: 0.9rem; font-weight: 600; display: none;
+    }}
+    .fresh-ok {{ display: block; background: var(--green-bg); color: var(--green-txt); }}
+    .fresh-stale {{ display: block; background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }}
     .container {{ max-width: 1120px; margin: 16px auto; padding: 0 14px 40px; }}
     .card {{
       background: var(--card); border-radius: 12px; padding: 16px;
@@ -464,10 +478,11 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label):
 <body>
   <header>
     <h1>📊 台股「地板股 + 布林通道 + 量能」盤後儀表板</h1>
-    <p>資料基準日：{etf['date']} ｜ 自動更新於：{updated_at}</p>
+    <p>資料基準日：{etf['date']} ｜ 網頁產生於：{updated_at} ｜ 觸發方式：{trigger_label}</p>
   </header>
 
   <div class="container">
+    <div id="freshBar" class="fresh-bar"></div>
     <!-- 0050 即時判定（加碼訊號 / 注意 + 近10年訊號統計） -->
     <div class="card">
       <div class="card-title">🎯 0050 (元大台灣50) 加碼時機判定</div>
@@ -558,6 +573,32 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label):
   </div>
 
   <script>
+    // ===== 資料是否為最新：用「看網頁當下」的台北時間，推算應該看到哪一天的收盤資料 =====
+    (function checkFreshness() {{ try {{
+      const DATA_DATE = "{etf['date']}";          // 網頁內資料的最新 K 棒日期
+      const GENERATED = "{updated_short}";        // 網頁產生時間（台北）
+      const READY_MIN = 17 * 60 + 30;             // 平日 17:30 後才要求看到當天資料
+      const tp = new Date(Date.now() + 8 * 3600 * 1000);   // 轉成台北時間（用 UTC getter 讀）
+      const fmt = d => d.toISOString().slice(0, 10);
+      let expect = new Date(Date.UTC(tp.getUTCFullYear(), tp.getUTCMonth(), tp.getUTCDate()));
+      const dow = expect.getUTCDay();             // 0=週日 6=週六
+      const mins = tp.getUTCHours() * 60 + tp.getUTCMinutes();
+      const isWeekday = dow >= 1 && dow <= 5;
+      if (!(isWeekday && mins >= READY_MIN)) {{
+        // 還沒到今天的更新時間（或週末）→ 往前找最近一個平日
+        do {{ expect.setUTCDate(expect.getUTCDate() - 1); }}
+        while (expect.getUTCDay() === 0 || expect.getUTCDay() === 6);
+      }}
+      const bar = document.getElementById('freshBar');
+      if (DATA_DATE >= fmt(expect)) {{
+        bar.className = 'fresh-bar fresh-ok';
+        bar.textContent = `✅ 資料為最新（${{DATA_DATE}} 收盤，網頁產生於 ${{GENERATED}}）`;
+      }} else {{
+        bar.className = 'fresh-bar fresh-stale';
+        bar.textContent = `⚠️ 資料可能尚未更新：目前停在 ${{DATA_DATE}} 收盤（應為 ${{fmt(expect)}}），網頁產生於 ${{GENERATED}}。若 ${{fmt(expect)}} 為國定假日可忽略。`;
+      }}
+    }} catch (e) {{ console.warn('freshness check failed', e); }} }})();
+
     const chartData = {json.dumps(chart_data, ensure_ascii=False)};
     const tw50Rows = {json.dumps(tw50_rows, ensure_ascii=False)};
     let currentFilter = 'all';
