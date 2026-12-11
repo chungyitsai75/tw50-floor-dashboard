@@ -22,6 +22,7 @@ STOP_LOSS_PCT = -12.0          # 個股勝率回測：停損門檻 %（與 floor
 ETF_FWD_HOLDS = [60, 120]      # 0050 訊號統計：訊號日買進後持有的交易日數（與 floor_alert.py 一致）
 COST_PCT = 0.1425 * 2 + 0.1    # 0050 統計扣除的來回成本 %（與 floor_alert.py 一致）
 MIN_BUY_WIN = 70.0             # 個股標記「可買」的最低勝率 %（與 config.yaml「最低可買勝率」一致）
+LIVE_QUOTE_URL = "https://tw50-quote.chungyitsai75.workers.dev/"            # Cloudflare Worker 網址（盤中即時報價用）；留空則不顯示即時區塊
 MIN_SAMPLES = 5                # 個股勝率最低樣本數（與 config.yaml「最低樣本數」一致）
 
 # 元大 API 失敗時的備份名單（與 floor_alert.py 一致，共 50 檔）
@@ -41,6 +42,123 @@ TW50_BACKUP = {
     "3037.TW": "欣興", "6446.TW": "藥華藥"
 }
 # ====================================================================================
+
+# ================= 證交所官方資料補缺（floor_alert.py 與 build_dashboard.py 共用，兩邊內容一致） =================
+import urllib.request as _twse_urlreq
+
+TWSE_URLS = [
+    "https://www.twse.com.tw/rwd/zh/afterTrading/STOCK_DAY?date={ym}01&stockNo={no}&response=json",
+    "https://www.twse.com.tw/exchangeReport/STOCK_DAY?response=json&date={ym}01&stockNo={no}",
+]
+
+
+def _twse_num(s):
+    s = str(s).replace(",", "").strip()
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def fetch_twse_daily(stock_no: str, months: int = 2) -> pd.DataFrame:
+    """抓證交所官方每日行情（本月起往前 months 個月），回傳 Open/High/Low/Close/Volume(股)；失敗回傳空表"""
+    today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
+    rows = []
+    for k in range(months):
+        ym = (today.replace(day=1) - pd.DateOffset(months=k)).strftime("%Y%m")
+        for tpl in TWSE_URLS:
+            try:
+                req = _twse_urlreq.Request(tpl.format(ym=ym, no=stock_no), headers={"User-Agent": "Mozilla/5.0"})
+                with _twse_urlreq.urlopen(req, timeout=10) as resp:
+                    js = json.loads(resp.read().decode("utf-8"))
+                if js.get("stat") != "OK" or not js.get("data"):
+                    continue
+                f = js["fields"]
+                i_d, i_v = f.index("日期"), f.index("成交股數")
+                i_o, i_h, i_l, i_c = f.index("開盤價"), f.index("最高價"), f.index("最低價"), f.index("收盤價")
+                for r in js["data"]:
+                    y, m, d = str(r[i_d]).strip().split("/")
+                    close = _twse_num(r[i_c])
+                    if close is None:          # 當天無成交（"--"）
+                        continue
+                    rows.append({
+                        "Date": pd.Timestamp(int(y) + 1911, int(m), int(d)),
+                        "Open": _twse_num(r[i_o]), "High": _twse_num(r[i_h]),
+                        "Low": _twse_num(r[i_l]), "Close": close, "Volume": _twse_num(r[i_v]),
+                    })
+                break                          # 這個月份已成功，不用試下一個網址
+            except Exception as e:
+                print(f"⚠️ 證交所 {stock_no} {ym} 資料抓取失敗（{type(e).__name__}）")
+    if not rows:
+        return pd.DataFrame()
+    return pd.DataFrame(rows).drop_duplicates("Date").set_index("Date").sort_index()
+
+
+def patch_with_twse(df: pd.DataFrame, stock_no: str = "0050") -> tuple:
+    """用證交所官方資料補 Yahoo 缺漏的交易日，並以官方收盤更新最新一天。
+    回傳 (補好的 df, 說明文字, 是否成功取得官方資料, 官方交易日集合)"""
+    tw = fetch_twse_daily(stock_no)
+    if tw.empty:
+        return df, "證交所資料無法取得，僅使用 Yahoo", False, set()
+
+    df = df.copy()
+    if getattr(df.index, "tz", None) is not None:
+        df.index = df.index.tz_localize(None)
+    df.index = pd.DatetimeIndex(df.index).normalize()
+    cols = ["Open", "High", "Low", "Close", "Volume"]
+    yahoo_dates = set(df.index)
+    added, updated = [], []
+
+    for d, row in tw.iterrows():
+        if d < df.index.min():
+            continue
+        if d not in yahoo_dates:
+            # Yahoo 是還原權值價：用「之後最近一個共同交易日」的比例換算，避免除息前後價格不連續
+            later = [x for x in tw.index if x > d and x in yahoo_dates]
+            ratio = (df.loc[later[0], "Close"] / tw.loc[later[0], "Close"]) if later else 1.0
+            new = {c: row[c] * ratio for c in ["Open", "High", "Low", "Close"]}
+            new["Volume"] = row["Volume"]
+            for c in df.columns:
+                new.setdefault(c, np.nan)
+            df.loc[d] = pd.Series(new)
+            added.append(d)
+
+    df = df.sort_index()
+    last_tw = tw.index.max()
+    if last_tw == df.index.max() and last_tw in yahoo_dates:
+        # 最新一天以官方收盤為準（最新一天之後不會再有除息調整，官方價＝還原價）
+        if abs(df.loc[last_tw, "Close"] - tw.loc[last_tw, "Close"]) > 0.001:
+            updated.append(last_tw)
+        for c in cols:
+            if c in df.columns and pd.notna(tw.loc[last_tw, c]):
+                df.loc[last_tw, c] = tw.loc[last_tw, c]
+
+    parts = []
+    if added:
+        parts.append("已用證交所補上 " + "、".join(d.strftime("%m/%d") for d in added))
+    if updated:
+        parts.append("最新收盤已改用證交所數字")
+    note = "；".join(parts) if parts else "已與證交所核對"
+    return df, note, True, set(tw.index)
+
+
+def find_missing_days(index, official_days: set = None, lookback: int = 10) -> list:
+    """找出最近 lookback 個交易日之間缺少的日子。
+    有官方交易日清單時，以官方為準（國定假日不會誤判）；沒有時，以「平日」推估（國定假日可能誤判）"""
+    idx = pd.DatetimeIndex(index)
+    if getattr(idx, "tz", None) is not None:
+        idx = idx.tz_localize(None)
+    idx = idx.normalize()
+    if len(idx) < 2:
+        return []
+    recent = idx[-lookback:]
+    have = set(recent)
+    if official_days:
+        expected = [d for d in official_days if recent.min() <= d <= recent.max()]
+    else:
+        expected = list(pd.bdate_range(recent.min(), recent.max()))
+    return sorted(d for d in expected if d not in have)
+# ==============================================================================================================
 
 
 def calc_win_rate(
@@ -136,6 +254,12 @@ def fetch_0050():
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
 
+    # Yahoo 台股資料偶爾會少一天：先用證交所官方資料補齊，再檢查是否仍有缺漏（與 floor_alert.py 一致）
+    df, data_note, twse_ok, official_days = patch_with_twse(df, "0050")
+    missing_days = find_missing_days(df.index, official_days if twse_ok else None)
+    missing_str = "、".join(d.strftime("%m/%d") for d in missing_days)
+    print(f"ℹ️ 0050 資料：{data_note}" + (f"｜⚠️ 仍缺 {missing_str}" if missing_days else ""))
+
     df["MA20"] = df["Close"].rolling(20).mean()
     df["STD20"] = df["Close"].rolling(20).std(ddof=0).replace(0, np.nan)
     df["BB_Upper"] = df["MA20"] + 2 * df["STD20"]
@@ -170,7 +294,8 @@ def fetch_0050():
     trial_win_str = calc_fwd_stats(df, trial_sig_all)
 
     # 圖表顯示最近 5 年（約 1250 個交易日），維持手機與網頁流暢度
-    df_valid = df.dropna().tail(1250).copy()
+    # 只排除指標還算不出來的前段資料，不因其他欄位缺值就整列刪掉最新一天
+    df_valid = df.dropna(subset=["Close", "MA20", "STD20", "Vol_MA20"]).tail(1250).copy()
     latest = df_valid.iloc[-1]
 
     extreme_df = df_valid[extreme_sig_all.reindex(df_valid.index, fill_value=False)]
@@ -245,17 +370,25 @@ def fetch_0050():
         "trial_count_5y": len(trial_df),
         "extreme_win_str": extreme_win_str,
         "trial_win_str": trial_win_str,
+        "data_note": data_note,
+        "missing_str": missing_str,
+        "official_days": official_days if twse_ok else None,
+        # 盤中即時估算用：最近 20 天收盤（含日期），網頁端用「前 19 天 + 即時價」估今天月線
+        "recent_closes": [round(float(x), 4) for x in df["Close"].dropna().tail(20)],
+        "recent_dates": [d.strftime("%Y%m%d") for d in df["Close"].dropna().tail(20).index],
     }
     return summary, chart_data
 
 
-def fetch_tw50():
+def fetch_tw50(official_days: set = None):
     tw50_dict, source_label = get_tw50_constituents()
     tickers_list = list(tw50_dict.keys())
     data = yf.download(
         tickers_list, period=STOCK_SCAN_PERIOD, interval="1d",
         auto_adjust=True, group_by="ticker", threads=True, progress=False
     )
+    stock_missing = find_missing_days(data.dropna(how="all").index, official_days)
+    stock_missing_str = "、".join(d.strftime("%m/%d") for d in stock_missing)
 
     rows = []
     failed_tickers = []
@@ -343,10 +476,10 @@ def fetch_tw50():
             continue
 
     rows.sort(key=lambda x: (x["prio"], -x["vol_ratio"]))
-    return rows, failed_tickers, source_label
+    return rows, failed_tickers, source_label, stock_missing_str
 
 
-def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label):
+def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str=""):
     tw_tz = timezone(timedelta(hours=8))
     now_tw = datetime.now(tw_tz)
     updated_at = now_tw.strftime("%Y-%m-%d %H:%M (台北時間)")
@@ -368,6 +501,12 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label):
         panic_text, panic_cls = f"⚠️ 局部修正警戒（{total_hit} 檔踩地板）", "badge-amber"
     else:
         panic_text, panic_cls = f"✅ 市場情緒平穩（{total_hit} 檔踩地板）", "badge-green"
+
+    data_warn_html = ""
+    if etf["missing_str"]:
+        data_warn_html += f'<div class="warn-box">⚠️ 0050 資料缺 {etf["missing_str"]}，以下數值可能不準。</div>'
+    if stock_missing_str:
+        data_warn_html += f'<div class="warn-box">⚠️ 個股資料缺 {stock_missing_str}，個股判斷可能不準。</div>'
 
     failed_html = ""
     if failed_tickers:
@@ -405,6 +544,15 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label):
     }}
     .fresh-ok {{ display: block; background: var(--green-bg); color: var(--green-txt); }}
     .fresh-stale {{ display: block; background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }}
+    .live {{
+      display: none; border: 1px dashed #94a3b8; border-radius: 10px; padding: 10px 14px;
+      margin: 0 0 12px; background: #f8fafc;
+    }}
+    .live-head {{ font-size: 0.8rem; color: var(--muted); margin-bottom: 6px; }}
+    .live-row {{ display: flex; flex-wrap: wrap; gap: 6px 22px; align-items: baseline; }}
+    .live-price {{ font-size: 1.5rem; font-weight: 700; }}
+    .live-item {{ font-size: 0.88rem; }}
+    .live-item b {{ font-weight: 700; }}
     .container {{ max-width: 1120px; margin: 16px auto; padding: 0 14px 40px; }}
     .card {{
       background: var(--card); border-radius: 12px; padding: 16px;
@@ -478,15 +626,26 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label):
 <body>
   <header>
     <h1>📊 台股「地板股 + 布林通道 + 量能」盤後儀表板</h1>
-    <p>資料基準日：{etf['date']} ｜ 網頁產生於：{updated_at} ｜ 觸發方式：{trigger_label}</p>
+    <p>資料基準日：{etf['date']} ｜ 網頁產生於：{updated_at} ｜ 觸發方式：{trigger_label}<br/>資料來源：{etf['data_note']}</p>
   </header>
 
   <div class="container">
     <div id="freshBar" class="fresh-bar"></div>
+    {data_warn_html}
     <!-- 0050 即時判定（加碼訊號 / 注意 + 近10年訊號統計） -->
     <div class="card">
       <div class="card-title">🎯 0050 (元大台灣50) 加碼時機判定</div>
       <div class="badge {etf['status_cls']}">{etf['status_text']}</div>
+      <div id="liveBox" class="live">
+        <div class="live-head" id="liveHead">⏱ 盤中即時（參考，正式判斷以收盤後為準）</div>
+        <div class="live-row">
+          <span class="live-price" id="livePrice">--</span>
+          <span class="live-item" id="liveChg"></span>
+          <span class="live-item">即時乖離 <b id="liveBias">--</b></span>
+          <span class="live-item">距地板價 <b id="liveFloor">--</b></span>
+          <span class="live-item">距加碼價 <b id="liveAdd">--</b></span>
+        </div>
+      </div>
       <div class="rule-box">
         <span><strong style="color:#dc2626;">紅 ▲ 加碼訊號：</strong>踩地板線 ({etf['floor_threshold']:.2f}%) + 破布林下軌 + 爆量 ≥ {VOL_MULTIPLIER}x（適合分批加碼、長期持有）</span>
         <span><strong style="color:#ea580c;">橘 ● 注意：</strong>踩地板線 + 出量 ≥ {TRIAL_VOL_MULTIPLIER}x（僅供參考，回測短期無優勢）</span>
@@ -598,6 +757,68 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label):
         bar.textContent = `⚠️ 資料可能尚未更新：目前停在 ${{DATA_DATE}} 收盤（應為 ${{fmt(expect)}}），網頁產生於 ${{GENERATED}}。若 ${{fmt(expect)}} 為國定假日可忽略。`;
       }}
     }} catch (e) {{ console.warn('freshness check failed', e); }} }})();
+
+    // ===== 盤中即時報價（透過 Cloudflare Worker 轉接證交所）=====
+    (function liveQuote() {{ try {{
+      const URL_ = {json.dumps(LIVE_QUOTE_URL)};
+      if (!URL_) return;
+      const CLOSES = {json.dumps(etf['recent_closes'])};
+      const DATES = {json.dumps(etf['recent_dates'])};
+      const BIAS_TH = {ETF_FLOOR_THRESHOLD}, BB_TH = {ETF_BB_POS_THRESHOLD};
+      const box = document.getElementById('liveBox');
+      const $ = id => document.getElementById(id);
+      box.style.display = 'block';
+
+      function taipeiNow() {{
+        const tp = new Date(Date.now() + 8 * 3600 * 1000);
+        return {{ dow: tp.getUTCDay(), mins: tp.getUTCHours() * 60 + tp.getUTCMinutes() }};
+      }}
+      function inSession() {{
+        const t = taipeiNow();
+        return t.dow >= 1 && t.dow <= 5 && t.mins >= 9 * 60 && t.mins <= 13 * 60 + 35;
+      }}
+      function color(v) {{ return v > 0 ? '#dc2626' : (v < 0 ? '#16a34a' : 'inherit'); }}
+      function gap(price, target) {{
+        const d = price - target;
+        return d <= 0 ? `已跌破（${{target.toFixed(2)}}）` : `還差 ${{d.toFixed(2)}} 元（${{target.toFixed(2)}}）`;
+      }}
+
+      async function update() {{
+        try {{
+          const r = await fetch(URL_, {{ cache: 'no-store' }});
+          const q = await r.json();
+          if (!q.ok || !q.price) throw new Error(q.error || 'no price');
+          // 估今天月線：報價日期若已在資料裡（例如盤中手動產生網頁），就排除那一天再算
+          let base = CLOSES.slice();
+          if (DATES.length && DATES[DATES.length - 1] === q.date) base = base.slice(0, -1);
+          const win = base.slice(-19).concat([q.price]);
+          const ma = win.reduce((a, b) => a + b, 0) / win.length;
+          const sd = Math.sqrt(win.reduce((a, b) => a + (b - ma) ** 2, 0) / win.length);
+          const bias = (q.price - ma) / ma * 100;
+          const floorP = ma * (1 + BIAS_TH / 100);
+          const addP = Math.min(floorP, ma + (BB_TH / 10) * 2 * sd);
+          const chg = q.prev ? (q.price / q.prev - 1) * 100 : null;
+          const closed = !inSession();
+
+          $('livePrice').textContent = q.price.toFixed(2) + ' 元';
+          $('liveChg').innerHTML = chg === null ? '' :
+            `<b style="color:${{color(chg)}}">${{chg > 0 ? '+' : ''}}${{chg.toFixed(2)}}%</b>`;
+          $('liveBias').textContent = bias.toFixed(2) + '%';
+          $('liveBias').style.color = bias <= BIAS_TH ? '#dc2626' : 'inherit';
+          $('liveFloor').textContent = gap(q.price, floorP);
+          $('liveAdd').textContent = gap(q.price, addP);
+          const t = (q.time || '').slice(0, 5);
+          const d = q.date ? `${{q.date.slice(4, 6)}}/${{q.date.slice(6, 8)}} ` : '';
+          $('liveHead').textContent = closed
+            ? `⏱ 最新報價 ${{d}}${{t}}（已收盤或非交易時間，正式判斷以收盤後為準）`
+            : `⏱ 盤中即時 ${{d}}${{t}}（每 30 秒更新，參考用，正式判斷以收盤後為準）`;
+        }} catch (e) {{
+          $('liveHead').textContent = '⏱ 即時報價暫時無法取得（不影響下方盤後資料）';
+        }}
+      }}
+      update();
+      setInterval(() => {{ if (inSession()) update(); }}, 30000);
+    }} catch (e) {{ console.warn('live quote failed', e); }} }})();
 
     const chartData = {json.dumps(chart_data, ensure_ascii=False)};
     const tw50Rows = {json.dumps(tw50_rows, ensure_ascii=False)};
@@ -711,8 +932,8 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label):
 
 def main():
     etf, chart_data = fetch_0050()
-    tw50_rows, failed_tickers, source_label = fetch_tw50()
-    generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label)
+    tw50_rows, failed_tickers, source_label, stock_missing_str = fetch_tw50(etf["official_days"])
+    generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str)
 
 
 if __name__ == "__main__":
