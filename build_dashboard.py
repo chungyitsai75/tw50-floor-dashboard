@@ -568,6 +568,9 @@ def fetch_tw50(official_days: set = None):
                 "vol": round(float(latest["Vol_Lots"])),
                 "vol_ratio": round(vol_ratio, 2),
                 "fwd": fwd,
+                # 盤中排行用：近 20 日收盤（估今天月線）與最後資料日
+                "closes": [round(float(v), 2) for v in df["Close"].dropna().tail(20)],
+                "last_date": df.index[-1].strftime("%Y%m%d"),
             })
         except Exception:
             failed_tickers.append(f"{code} {name}")
@@ -700,6 +703,13 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     .kpi-price .kpi-val {{ font-size: 1.6rem; }}
     .up {{ color: #dc2626; }} .down {{ color: #16a34a; }}
     td.fwd {{ text-align: left; }}
+    .mover-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }}
+    .mover-grid h4 {{ margin: 0 0 6px; font-size: 0.95rem; }}
+    .mover-grid table {{ width: 100%; min-width: 0; }}
+    .mover-grid td, .mover-grid th {{ padding: 6px 6px; }}
+    .mover-sum {{ font-size: 0.9rem; margin: 4px 0 10px; }}
+    .mover-sum b {{ font-size: 1.05rem; }}
+    .floor-hit {{ color: #dc2626; font-weight: 700; }}
     th.fwd-th {{ text-align: left; cursor: help; }}
     th.fwd-th span {{ border-bottom: 1px dotted #94a3b8; }}
     .fwd-sub {{ font-size: 0.78rem; color: #64748b; margin-top: 2px; }}
@@ -831,6 +841,18 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       <div id="chart"></div>
     </div>
 
+    <!-- 台灣 50 盤中漲跌排行（透過 Cloudflare Worker 抓證交所即時報價） -->
+    <div class="card" id="moverCard" style="display:none;">
+      <div class="card-title">📊 台灣 50 盤中漲跌排行（前 10 名）</div>
+      <div class="live-head" id="moverHead">⏱ 讀取中…</div>
+      <div class="mover-sum" id="moverSum"></div>
+      <div class="mover-grid">
+        <div><h4>📉 跌最多</h4><div class="table-wrap"><table><thead><tr><th>代號</th><th>名稱</th><th>現價</th><th>漲跌幅</th><th>即時乖離</th><th>地板</th></tr></thead><tbody id="moverDown"></tbody></table></div></div>
+        <div><h4>📈 漲最多</h4><div class="table-wrap"><table><thead><tr><th>代號</th><th>名稱</th><th>現價</th><th>漲跌幅</th><th>即時乖離</th><th>地板</th></tr></thead><tbody id="moverUp"></tbody></table></div></div>
+      </div>
+      <div class="live-head" style="margin-top:8px;">即時乖離＝用前 19 日收盤＋現價估今天月線；「已到地板」＝即時乖離 ≤ 該股地板線。盤中僅供參考，正式判斷以收盤後為準。</div>
+    </div>
+
     <!-- 台灣 50 掃描表 -->
     <div class="card">
       <div class="card-title">🔍 台灣 50 成分股地板與量能掃描（成功 {len(tw50_rows)} 檔 ｜ 名單來源：{source_label}）</div>
@@ -953,6 +975,77 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       update();
       setInterval(() => {{ if (inSession()) update(); }}, 30000);
     }} catch (e) {{ console.warn('live quote failed', e); }} }})();
+
+    // ===== 台灣 50 盤中漲跌排行（一次抓 50 檔即時報價）=====
+    (function movers() {{ try {{
+      const URL_ = {json.dumps(LIVE_QUOTE_URL)};
+      const ROWS = {json.dumps([{"code": r["code"], "name": r["name"], "floor": r["floor"], "closes": r["closes"], "last_date": r["last_date"]} for r in tw50_rows], ensure_ascii=False)};
+      if (!URL_ || !ROWS.length) return;
+      const PANIC = {PANIC_FLOOR_CNT}, TOP = 10;
+      const card = document.getElementById('moverCard');
+      const $ = id => document.getElementById(id);
+      card.style.display = 'block';
+      const byCode = Object.fromEntries(ROWS.map(r => [r.code, r]));
+      const url = URL_ + (URL_.includes('?') ? '&' : '?') + 'codes=' + ROWS.map(r => r.code).join(',');
+
+      function inSession() {{
+        const tp = new Date(Date.now() + 8 * 3600 * 1000);
+        const m = tp.getUTCHours() * 60 + tp.getUTCMinutes(), d = tp.getUTCDay();
+        return d >= 1 && d <= 5 && m >= 9 * 60 && m <= 13 * 60 + 35;
+      }}
+      const clr = v => v > 0 ? '#dc2626' : (v < 0 ? '#16a34a' : 'inherit');
+      const pctTxt = v => `<b style="color:${{clr(v)}}">${{v > 0 ? '+' : ''}}${{v.toFixed(2)}}%</b>`;
+
+      function rowHtml(x) {{
+        const fl = x.atFloor ? '<span class="floor-hit">已到地板</span>'
+                             : `<span style="color:#64748b">差 ${{(x.bias - x.floor).toFixed(1)}}%</span>`;
+        return `<tr><td>${{x.code}}</td><td>${{x.name}}</td><td>${{x.price.toFixed(2)}}</td>
+          <td>${{pctTxt(x.chg)}}</td><td>${{x.bias.toFixed(2)}}%</td><td>${{fl}}</td></tr>`;
+      }}
+
+      async function update() {{
+        try {{
+          const r = await fetch(url, {{ cache: 'no-store' }});
+          const js = await r.json();
+          if (!js.ok || !Array.isArray(js.quotes)) throw new Error(js.error || 'Worker 尚未更新為多檔版本');
+          let date = '', time = '';
+          const list = [];
+          for (const q of js.quotes) {{
+            const base = byCode[q.code];
+            if (!base || !q.price || !q.prev) continue;
+            let cl = base.closes.slice();
+            if (base.last_date === q.date) cl = cl.slice(0, -1);
+            const win = cl.slice(-19).concat([q.price]);
+            const ma = win.reduce((a, b) => a + b, 0) / win.length;
+            const bias = (q.price - ma) / ma * 100;
+            list.push({{ code: q.code, name: base.name, price: q.price, chg: (q.price / q.prev - 1) * 100,
+                         bias, floor: base.floor, atFloor: bias <= base.floor }});
+            if ((q.date || '') + (q.time || '') > date + time) {{ date = q.date || ''; time = q.time || ''; }}
+          }}
+          if (!list.length) throw new Error('沒有報價');
+          const down = list.slice().sort((a, b) => a.chg - b.chg).slice(0, TOP);
+          const up = list.slice().sort((a, b) => b.chg - a.chg).slice(0, TOP);
+          $('moverDown').innerHTML = down.map(rowHtml).join('');
+          $('moverUp').innerHTML = up.map(rowHtml).join('');
+          const drop5 = list.filter(x => x.chg <= -5).length;
+          const floorN = list.filter(x => x.atFloor).length;
+          const nUp = list.filter(x => x.chg > 0).length, nDn = list.filter(x => x.chg < 0).length;
+          $('moverSum').innerHTML =
+            `上漲 <b style="color:#dc2626">${{nUp}}</b> 檔｜下跌 <b style="color:#16a34a">${{nDn}}</b> 檔｜跌超過 5%：<b>${{drop5}}</b> 檔｜` +
+            `盤中已到地板：<b class="${{floorN >= PANIC ? 'floor-hit' : ''}}">${{floorN}}</b> 檔` +
+            (floorN >= PANIC ? `（⚠️ 已達全市場恐慌門檻 ${{PANIC}} 檔，收盤後確認）` : `（全市場恐慌門檻 ${{PANIC}} 檔）`) +
+            `｜共 ${{list.length}} 檔有報價`;
+          const d = date ? `${{date.slice(4, 6)}}/${{date.slice(6, 8)}} ` : '';
+          $('moverHead').textContent = inSession()
+            ? `⏱ 盤中即時 ${{d}}${{time.slice(0, 5)}}（每 30 秒更新，參考用）`
+            : `⏱ 最新報價 ${{d}}${{time.slice(0, 5)}}（已收盤或非交易時間）`;
+        }} catch (e) {{
+          $('moverHead').textContent = '⏱ 盤中排行暫時無法取得（' + e.message + '），不影響下方盤後資料';
+        }}
+      }}
+      update();
+      setInterval(() => {{ if (inSession()) update(); }}, 30000);
+    }} catch (e) {{ console.warn('movers failed', e); }} }})();
 
     const chartData = {json.dumps(chart_data, ensure_ascii=False)};
     const tw50Rows = {json.dumps(tw50_rows, ensure_ascii=False)};
