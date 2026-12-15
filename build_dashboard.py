@@ -965,9 +965,10 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
           $('liveAdd').textContent = gap(q.price, addP);
           const t = (q.time || '').slice(0, 5);
           const d = q.date ? `${{q.date.slice(4, 6)}}/${{q.date.slice(6, 8)}} ` : '';
-          $('liveHead').textContent = closed
+          const src = q.source === 'yahoo' ? '｜來源：Yahoo 備援' : '';
+          $('liveHead').textContent = (closed
             ? `⏱ 最新報價 ${{d}}${{t}}（已收盤或非交易時間，正式判斷以收盤後為準）`
-            : `⏱ 盤中即時 ${{d}}${{t}}（每 30 秒更新，參考用，正式判斷以收盤後為準）`;
+            : `⏱ 盤中即時 ${{d}}${{t}}（每 30 秒更新，參考用，正式判斷以收盤後為準）`) + src;
         }} catch (e) {{
           $('liveHead').textContent = '⏱ 即時報價暫時無法取得（不影響下方盤後資料）';
         }}
@@ -986,7 +987,11 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       const $ = id => document.getElementById(id);
       card.style.display = 'block';
       const byCode = Object.fromEntries(ROWS.map(r => [r.code, r]));
-      const url = URL_ + (URL_.includes('?') ? '&' : '?') + 'codes=' + ROWS.map(r => r.code).join(',');
+      // Worker 一次最多 30 檔 → 分批送（每批 25 檔）
+      const codes = ROWS.map(r => r.code), urls = [];
+      for (let i = 0; i < codes.length; i += 25)
+        urls.push(URL_ + (URL_.includes('?') ? '&' : '?') + 'codes=' + codes.slice(i, i + 25).join(','));
+      const SRC = {{ twse: '證交所', yahoo: 'Yahoo 備援' }};
 
       function inSession() {{
         const tp = new Date(Date.now() + 8 * 3600 * 1000);
@@ -1005,12 +1010,13 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
 
       async function update() {{
         try {{
-          const r = await fetch(url, {{ cache: 'no-store' }});
-          const js = await r.json();
-          if (!js.ok || !Array.isArray(js.quotes)) throw new Error(js.error || 'Worker 尚未更新為多檔版本');
+          const parts = await Promise.all(urls.map(u => fetch(u, {{ cache: 'no-store' }}).then(r => r.json()).catch(e => ({{ ok: false, error: String(e) }}))));
+          const okParts = parts.filter(js => js.ok && Array.isArray(js.quotes));
+          if (!okParts.length) throw new Error(parts[0].error || 'Worker 尚未更新為多檔版本');
+          const srcTxt = [...new Set(okParts.map(js => SRC[js.source] || js.source || '證交所'))].join('／');
           let date = '', time = '';
           const list = [];
-          for (const q of js.quotes) {{
+          for (const q of okParts.flatMap(js => js.quotes)) {{
             const base = byCode[q.code];
             if (!base || !q.price || !q.prev) continue;
             let cl = base.closes.slice();
@@ -1036,9 +1042,9 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
             (floorN >= PANIC ? `（⚠️ 已達全市場恐慌門檻 ${{PANIC}} 檔，收盤後確認）` : `（全市場恐慌門檻 ${{PANIC}} 檔）`) +
             `｜共 ${{list.length}} 檔有報價`;
           const d = date ? `${{date.slice(4, 6)}}/${{date.slice(6, 8)}} ` : '';
-          $('moverHead').textContent = inSession()
+          $('moverHead').textContent = (inSession()
             ? `⏱ 盤中即時 ${{d}}${{time.slice(0, 5)}}（每 30 秒更新，參考用）`
-            : `⏱ 最新報價 ${{d}}${{time.slice(0, 5)}}（已收盤或非交易時間）`;
+            : `⏱ 最新報價 ${{d}}${{time.slice(0, 5)}}（已收盤或非交易時間）`) + `｜來源：${{srcTxt}}`;
         }} catch (e) {{
           $('moverHead').textContent = '⏱ 盤中排行暫時無法取得（' + e.message + '），不影響下方盤後資料';
         }}
