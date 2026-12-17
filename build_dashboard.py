@@ -341,6 +341,135 @@ def calc_fwd_stats(df: pd.DataFrame, signal_series: pd.Series, holds: list = ETF
     return "\n".join(lines)
 
 
+def _kd_last(df) -> float:
+    """0050 最後一天的日 KD(9,3,3) K 值（夜盤區塊的參考標示用）"""
+    try:
+        lo = df["Low"].rolling(9).min(); hi = df["High"].rolling(9).max()
+        rsv = ((df["Close"] - lo) / (hi - lo) * 100).fillna(50)
+        k = 50.0
+        for v in rsv.to_numpy():
+            k = k * 2 / 3 + float(v) / 3
+        return round(k, 1)
+    except Exception:
+        return None
+
+
+# ================= 台指期夜盤歷史（期交所盤後資料，給網頁夜盤區塊判斷「同一波下跌」用） =================
+# 期交所「期貨每日交易行情」：盤後時段標在「所屬的下一個交易日」（T 日盤後 = T-1 15:00 ~ T 05:00）
+# 夜盤漲跌% = T 日盤後收盤 ÷ 同合約 T-1 日盤結算價 − 1（與 backtest_night2.py 定義相同）
+# 歷史記錄 night_history.json：先讀回「已發佈網站」上的舊檔，再合併最近約 20 天的新資料（某天失敗下次會自動補回）
+TAIFEX_DOWN_URL = "https://www.taifex.com.tw/cht/3/futDataDown"
+NIGHT_HISTORY_URL = "https://chungyitsai75.github.io/tw50-floor-dashboard/night_history.json"
+NIGHT_HISTORY_FILE = "night_history.json"
+NIGHT_KEEP = 40                 # 保留最近 40 個交易日
+NIGHT_SIG = -1.5                # 夜盤大跌門檻 %
+NIGHT_HEAVY = -2.0              # 夜盤重挫門檻 %
+NIGHT_EVENT_DAYS = 20           # 事件首日起算 20 個交易日內算「同一波下跌」
+
+
+def _taifex_tx_recent(days: int = 20) -> list:
+    """向期交所下載最近 days 個日曆天的台指期（TX）行情，算出每天的夜盤漲跌"""
+    import io
+    import time as _time
+    import urllib.parse
+    today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
+    start = today - pd.Timedelta(days=days)
+    data = urllib.parse.urlencode({
+        "down_type": "1", "commodity_id": "TX", "commodity_id2": "",
+        "queryStartDate": start.strftime("%Y/%m/%d"), "queryEndDate": today.strftime("%Y/%m/%d"),
+    }).encode()
+    raw = None
+    for k in range(3):
+        try:
+            req = _twse_urlreq.Request(TAIFEX_DOWN_URL, data=data, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36",
+                "Referer": "https://www.taifex.com.tw/cht/3/futDailyMarketView"})
+            with _twse_urlreq.urlopen(req, timeout=20) as r:
+                raw = r.read()
+            break
+        except Exception as e:
+            print(f"⚠️ 期交所夜盤資料下載失敗（第 {k + 1} 次）：{e}")
+            _time.sleep(3)
+    if raw is None:
+        return []
+    txt = raw.decode("cp950", errors="replace")
+    df = pd.read_csv(io.StringIO(txt), dtype=str, index_col=False)
+    df.columns = [c.strip() for c in df.columns]
+    if "交易時段" not in df.columns:
+        raise RuntimeError("期交所回傳格式不符：" + txt[:120])
+    df = df[df["契約"].astype(str).str.strip() == "TX"].copy()
+    df["到期"] = df["到期月份(週別)"].astype(str).str.strip()
+    df = df[df["到期"].str.fullmatch(r"\d{6}")]
+    df["日期"] = pd.to_datetime(df["交易日期"].astype(str).str.strip(), format="%Y/%m/%d", errors="coerce")
+    df["時段"] = df["交易時段"].astype(str).str.strip()
+    for c in ("收盤價", "結算價", "成交量"):
+        df[c] = pd.to_numeric(df[c].astype(str).str.replace(",", "").str.strip(), errors="coerce")
+    day = df[df["時段"] == "一般"]
+    night = df[(df["時段"] == "盤後") & (df["成交量"] > 0)].dropna(subset=["收盤價"])
+    days = sorted(day["日期"].dropna().unique())
+    settle = day.set_index(["日期", "到期"])["結算價"]
+    rows = []
+    for d, g in night.groupby("日期"):
+        prev = [x for x in days if x < d]
+        if not prev:
+            continue
+        p = prev[-1]
+        best = g.sort_values("成交量", ascending=False).iloc[0]
+        base = settle.get((p, best["到期"]), np.nan)
+        if not np.isfinite(base) or base <= 0:
+            continue
+        rows.append({"date": d.strftime("%Y%m%d"), "prev": pd.Timestamp(p).strftime("%Y%m%d"),
+                     "contract": best["到期"], "settle_prev": float(base), "close": float(best["收盤價"]),
+                     "pct": round((float(best["收盤價"]) / float(base) - 1) * 100, 3)})
+    return rows
+
+
+def fetch_night_history() -> tuple:
+    """回傳 (夜盤歷史 list（舊→新）, 狀態說明)；並把合併後的結果寫成 night_history.json 一起發佈"""
+    old = []
+    try:
+        req = _twse_urlreq.Request(NIGHT_HISTORY_URL + f"?t={int(datetime.now().timestamp())}", headers={"User-Agent": "Mozilla/5.0"})
+        with _twse_urlreq.urlopen(req, timeout=15) as r:
+            old = json.loads(r.read().decode("utf-8")).get("rows", [])
+    except Exception as e:
+        print(f"ℹ️ 讀不到已發佈的 night_history.json（第一次執行屬正常）：{e}")
+    try:
+        new = _taifex_tx_recent(20)
+        note = "期交所" if new else ""
+    except Exception as e:
+        print(f"⚠️ 期交所夜盤資料解析失敗：{e}")
+        new, note = [], ""
+    merged = {r["date"]: r for r in old}
+    merged.update({r["date"]: r for r in new})
+    rows = [merged[k] for k in sorted(merged)][-NIGHT_KEEP:]
+    if not new:
+        note = "期交所暫時無法取得，沿用前次資料" if rows else ""
+    try:
+        with open(NIGHT_HISTORY_FILE, "w", encoding="utf-8") as f:
+            json.dump({"updated": datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M"),
+                       "rows": rows}, f, ensure_ascii=False, indent=1)
+    except Exception as e:
+        print(f"⚠️ 寫入 night_history.json 失敗：{e}")
+    print(f"✅ 夜盤歷史：{len(rows)} 天（{note or '無資料'}）")
+    return rows, note
+
+
+def night_event(rows: list) -> dict:
+    """事件首日：由舊往新掃描，夜盤 ≤ −1.5% 且距目前事件首日已超過 20 個交易日（或還沒有事件）才算新事件"""
+    start_i, last_sig = None, None
+    for i, r in enumerate(rows):
+        if r["pct"] <= NIGHT_SIG:
+            last_sig = i
+            if start_i is None or i - start_i >= NIGHT_EVENT_DAYS:
+                start_i = i
+    if start_i is None:
+        return {}
+    return {"start": rows[start_i]["date"], "start_pct": rows[start_i]["pct"],
+            "last": rows[last_sig]["date"], "last_pct": rows[last_sig]["pct"],
+            "days_since_start": len(rows) - start_i}       # 首日當天算第 1 個交易日
+# ==============================================================================================================
+
+
 def fetch_0050():
     df = yf.download(ETF_TICKER, period=ETF_PERIOD, interval="1d", auto_adjust=True, progress=False)
     if isinstance(df.columns, pd.MultiIndex):
@@ -471,6 +600,7 @@ def fetch_0050():
         "official_days": official_days if twse_ok else None,
         # 盤中即時估算用：最近 20 天收盤（含日期），網頁端用「前 19 天 + 即時價」估今天月線
         "recent_closes": [round(float(x), 4) for x in df["Close"].dropna().tail(20)],
+        "k_last": _kd_last(df),
         "recent_dates": [d.strftime("%Y%m%d") for d in df["Close"].dropna().tail(20).index],
     }
     return summary, chart_data
@@ -583,7 +713,7 @@ def fetch_tw50(official_days: set = None):
 
 
 def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str="", list_warn="",
-                  panic_stats="無資料", volpanic_stats="無資料"):
+                  panic_stats="無資料", volpanic_stats="無資料", night_rows=None, night_note=""):
     tw_tz = timezone(timedelta(hours=8))
     now_tw = datetime.now(tw_tz)
     updated_at = now_tw.strftime("%Y-%m-%d %H:%M (台北時間)")
@@ -703,6 +833,8 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     .kpi-price .kpi-val {{ font-size: 1.6rem; }}
     .up {{ color: #dc2626; }} .down {{ color: #16a34a; }}
     td.fwd {{ text-align: left; }}
+    .live.night {{ background: #f5f3ff; border-color: #ddd6fe; margin-top: 8px; display: none; }}
+    .night-state {{ font-weight: 700; margin: 4px 0 6px; font-size: 1rem; }}
     .mover-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }}
     .mover-grid h4 {{ margin: 0 0 6px; font-size: 0.95rem; }}
     .mover-grid table {{ width: 100%; min-width: 0; }}
@@ -778,6 +910,19 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
           <span class="live-item">距地板價 <b id="liveFloor">--</b></span>
           <span class="live-item">距加碼價 <b id="liveAdd">--</b></span>
         </div>
+      </div>
+      <div id="nightBox" class="live night">
+        <div class="live-head" id="nightHead">🌙 台指期夜盤（讀取中…）</div>
+        <div class="night-state" id="nightState"></div>
+        <div class="live-row">
+          <span class="live-item">夜盤 <b id="nightPrice">--</b></span>
+          <span class="live-item" id="nightChg"></span>
+          <span class="live-item">0050 預估 <b id="nightEst">--</b></span>
+          <span class="live-item">距加碼價 <b id="nightAdd">--</b></span>
+          <span class="live-item">日 K 值 <b id="nightK">--</b></span>
+        </div>
+        <div class="live-head" id="nightEvent"></div>
+        <div class="live-head">預估價＝0050 最新收盤 ×（1＋夜盤漲跌）。夜盤看不到週末和長假的消息，長假後請看上方 0050 即時區塊；最終以 16:37 Discord 為準。</div>
       </div>
       <div class="rule-box">
         <span><strong style="color:#dc2626;">紅 ▲ 加碼訊號：</strong>踩地板線 ({etf['floor_threshold']:.2f}%) + 破布林下軌 + 爆量 ≥ {VOL_MULTIPLIER}x（適合分批加碼、長期持有）</span>
@@ -976,6 +1121,108 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       update();
       setInterval(() => {{ if (inSession()) update(); }}, 30000);
     }} catch (e) {{ console.warn('live quote failed', e); }} }})();
+
+    // ===== 台指期夜盤（15:00 ~ 05:00 每 60 秒更新；狀態由上往下判斷）=====
+    (function nightBox() {{ try {{
+      const URL_ = {json.dumps(LIVE_QUOTE_URL)};
+      if (!URL_) return;
+      const CLOSES = {json.dumps(etf['recent_closes'])};
+      const DATES = {json.dumps(etf['recent_dates'])};
+      const K_LAST = {json.dumps(etf.get('k_last'))};
+      const HIST = {json.dumps(night_rows or [])};
+      const HIST_NOTE = {json.dumps(night_note)};
+      const BIAS_TH = {ETF_FLOOR_THRESHOLD}, BB_TH = {ETF_BB_POS_THRESHOLD};
+      const SIG = {NIGHT_SIG}, HEAVY = {NIGHT_HEAVY}, EVENT_DAYS = {NIGHT_EVENT_DAYS};
+      const $ = id => document.getElementById(id);
+      $('nightBox').style.display = 'block';
+      const md = s => s ? `${{s.slice(4, 6)}}/${{s.slice(6, 8)}}` : '';
+      const pctTxt = v => `<b style="color:${{v > 0 ? '#dc2626' : (v < 0 ? '#16a34a' : 'inherit')}}">${{v > 0 ? '+' : ''}}${{v.toFixed(2)}}%</b>`;
+      $('nightK').textContent = K_LAST === null ? '--' : K_LAST.toFixed(1);
+
+      function nightSession() {{
+        const tp = new Date(Date.now() + 8 * 3600 * 1000);
+        const m = tp.getUTCHours() * 60 + tp.getUTCMinutes(), d = tp.getUTCDay();
+        return (m >= 15 * 60 && d >= 1 && d <= 5) || (m <= 5 * 60 + 5 && d >= 2 && d <= 6);
+      }}
+
+      // 事件首日：舊→新掃描；夜盤 ≤ −1.5% 且距目前首日 ≥ 20 個交易日（或還沒有事件）才開新事件
+      function eventInfo(rows) {{
+        let start = -1;
+        rows.forEach((r, i) => {{ if (r.pct <= SIG && (start < 0 || i - start >= EVENT_DAYS)) start = i; }});
+        return start < 0 ? null : {{ i: start, date: rows[start].date, pct: rows[start].pct, n: rows.length - start }};
+      }}
+
+      async function update() {{
+        let q = null;
+        try {{
+          const r = await fetch(URL_ + (URL_.includes('?') ? '&' : '?') + 'night=1', {{ cache: 'no-store' }});
+          q = await r.json();
+          if (!q.ok || !q.price) throw new Error(q.error || '沒有夜盤成交');
+        }} catch (e) {{
+          q = null;
+          $('nightHead').textContent = '🌙 夜盤即時報價暫時無法取得（' + e.message + '）';
+        }}
+        // 歷史＋今晚（若今晚還不在歷史裡）
+        const rows = HIST.slice();
+        const lastHist = rows.length ? rows[rows.length - 1].date : '';
+        const liveIsNew = q && q.sdate && q.sdate >= lastHist;
+        if (liveIsNew) rows.push({{ date: 'live', pct: q.pct }});
+        const ev = eventInfo(rows);
+        if (!HIST.length) {{
+          $('nightEvent').textContent = '歷史夜盤暫時無法取得（無法判斷是否為同一波下跌）';
+        }} else if (ev) {{
+          const startTxt = ev.date === 'live' ? '今晚' : md(ev.date);
+          $('nightEvent').textContent = (ev.n <= EVENT_DAYS
+            ? `📌 同一波下跌：事件首日 ${{startTxt}}（${{ev.pct.toFixed(2)}}%），至今第 ${{ev.n}} 個交易日（20 日內不重複加碼）`
+            : `上次夜盤大跌事件首日 ${{startTxt}}（${{ev.pct.toFixed(2)}}%），已超過 20 個交易日；下一次夜盤 ≤ ${{SIG}}% 算新事件`)
+            + (HIST_NOTE && HIST_NOTE !== '期交所' ? `（${{HIST_NOTE}}）` : '');
+        }} else {{
+          $('nightEvent').textContent = `近 ${{HIST.length}} 個交易日沒有夜盤 ≤ ${{SIG}}%`;
+        }}
+        if (!q) return;
+
+        const pct = q.pct;
+        const lastDate = DATES[DATES.length - 1];
+        const fresh = q.sdate === lastDate;          // 這場夜盤是在 0050 最新收盤之後
+        $('nightPrice').textContent = q.price.toLocaleString() + '（' + (q.contract || '近月') + '）';
+        $('nightChg').innerHTML = pctTxt(pct) + ` <span style="color:#64748b">vs 日盤結算 ${{q.ref ? q.ref.toLocaleString() : '--'}}</span>`;
+        const src = q.source === 'yahoo' ? '｜來源：Yahoo 備援' : '';
+        const t = (q.time || '').replace(/^([0-9]{{2}})([0-9]{{2}}).*/, '$1:$2');
+        $('nightHead').textContent = (nightSession()
+          ? `🌙 台指期夜盤即時（${{md(q.sdate)}} 15:00 起，報價 ${{t}}，每 60 秒更新）`
+          : `🌙 最近一場夜盤（${{md(q.sdate)}} 15:00 ~ 隔天 05:00，收在 ${{t}}）`) + src;
+
+        if (!fresh) {{
+          $('nightEst').textContent = '--'; $('nightAdd').textContent = '--';
+          $('nightState').textContent = '⚪ 這場夜盤已反映在最新收盤裡（今晚 15:00 開始新的一場）';
+          $('nightState').style.color = '#64748b';
+          return;
+        }}
+        const est = CLOSES[CLOSES.length - 1] * (1 + pct / 100);
+        const win = CLOSES.slice(-19).concat([est]);
+        const ma = win.reduce((a, b) => a + b, 0) / win.length;
+        const sd = Math.sqrt(win.reduce((a, b) => a + (b - ma) ** 2, 0) / win.length);
+        const addP = Math.min(ma * (1 + BIAS_TH / 100), ma + (BB_TH / 10) * 2 * sd);
+        const diff = (est / addP - 1) * 100;
+        $('nightEst').textContent = est.toFixed(2) + ' 元';
+        $('nightAdd').textContent = diff <= 0 ? `已低於（${{addP.toFixed(2)}}）` : `還差 ${{diff.toFixed(1)}}%（${{addP.toFixed(2)}}）`;
+
+        let st, col;
+        if (est <= addP) {{ st = '🔴 預估到加碼價：明天收盤若爆量（≥ 2x）會亮紅▲'; col = '#b91c1c'; }}
+        else if (pct <= HEAVY) {{ st = `🟣 夜盤重挫（≤ ${{HEAVY}}%）：歷史 120 天勝率 93%，建議一次加碼`; col = '#6d28d9'; }}
+        else if (pct <= SIG) {{ st = `🟣 夜盤大跌（≤ ${{SIG}}%）：歷史 120 天平均多賺約 6%`; col = '#7c3aed'; }}
+        else if (diff < 2) {{ st = '🟠 接近加碼價（差不到 2%），可先準備資金'; col = '#c2410c'; }}
+        else {{ st = '⚪ 平穩'; col = '#64748b'; }}
+        if (pct <= SIG && K_LAST !== null) {{
+          if (K_LAST < 20) st += '｜＋K<20（短線較穩）';
+          else if (K_LAST > 50) st += '｜高檔轉弱，20 天內可能再跌';
+        }}
+        if (pct <= SIG && ev && ev.date !== 'live' && ev.n <= EVENT_DAYS) st += '｜同一波下跌，首日已是訊號日';
+        $('nightState').textContent = st; $('nightState').style.color = col;
+      }}
+      update();
+      setInterval(() => {{ if (nightSession()) update(); }}, 60000);
+    }} catch (e) {{ console.warn('night box failed', e); }} }})();
 
     // ===== 台灣 50 盤中漲跌排行（一次抓 50 檔即時報價）=====
     (function movers() {{ try {{
@@ -1201,11 +1448,12 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
 def main():
     etf, chart_data = fetch_0050()
     tw50_rows, failed_tickers, source_label, stock_missing_str, list_warn, market = fetch_tw50(etf["official_days"])
+    night_rows, night_note = fetch_night_history()
     panic_stats, volpanic_stats = market_signal_stats(
         etf["df"], market["hit_cnt"], market["strong_cnt"], PANIC_FLOOR_CNT, PANIC_VOL_CNT
     )
     generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str, list_warn,
-                  panic_stats, volpanic_stats)
+                  panic_stats, volpanic_stats, night_rows, night_note)
 
 
 if __name__ == "__main__":
