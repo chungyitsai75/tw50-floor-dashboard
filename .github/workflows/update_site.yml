@@ -1,10 +1,9 @@
 name: Daily Floor Stock Dashboard
 
 on:
-  schedule:
-    # UTC 08:43 = 台灣時間 16:43（週一至週五盤後資料最齊全）
-    - cron: "43 8 * * 1-5"
-  workflow_dispatch: # 允許隨時在 GitHub 網頁手動按一下立即更新
+  # 每天 16:43 由 cron-job.org 觸發（週一至週五）；GitHub 內建排程常延遲數小時，已移除
+  # cron-job.org 故障時，可在 GitHub 網頁 Actions → Run workflow 手動補跑
+  workflow_dispatch:
 
 permissions:
   contents: read
