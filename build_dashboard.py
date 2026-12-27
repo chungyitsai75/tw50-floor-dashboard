@@ -338,7 +338,28 @@ def calc_fwd_stats(df: pd.DataFrame, signal_series: pd.Series, holds: list = ETF
                 f"抱{h}日：勝率 {(hit > 0).mean() * 100:.0f}%、均報 {hit.mean():+.1f}%"
                 f"（{len(hit)}天｜{base_txt}）"
             )
+    mask = (sig & valid).reindex(df.index, fill_value=False).to_numpy()
+    ev = signal_events(df.index[mask], df.index)
+    if ev["days"]:
+        lines.append(f"去重：{ev['days']} 天＝{ev['waves']} 波（間隔 {EVENT_GAP_DAYS} 交易日內算同一波）｜最近觸發 {ev['last']}")
     return "\n".join(lines)
+
+
+EVENT_GAP_DAYS = 20   # 去重事件：與上一個訊號日相隔 ≤ 20 個交易日視為同一波（與夜盤「事件首日」同邏輯）
+
+
+def signal_events(sig_dates, all_index) -> dict:
+    """把訊號日去重成「波」：股災連續觸發的天數只算一波，避免只看天數誤判（網頁顯示用，不影響勝率計算）"""
+    if len(sig_dates) == 0:
+        return {"days": 0, "waves": 0, "last": ""}
+    pos = pd.Index(all_index).get_indexer(sig_dates)
+    pos = pos[pos >= 0]
+    waves, prev = 0, None
+    for p in pos:
+        if prev is None or p - prev > EVENT_GAP_DAYS:
+            waves += 1
+        prev = p
+    return {"days": int(len(sig_dates)), "waves": waves, "last": pd.Timestamp(sig_dates[-1]).strftime("%Y/%m/%d")}
 
 
 def _kd_last(df) -> float:
@@ -474,6 +495,8 @@ def fetch_0050():
     df = yf.download(ETF_TICKER, period=ETF_PERIOD, interval="1d", auto_adjust=True, progress=False)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
+    if df.empty or "Close" not in df.columns:
+        raise ValueError(f"Yahoo Finance 沒有回傳 {ETF_TICKER} 的資料（可能暫時連不上），本次不更新網頁，前一版網頁維持不變")
 
     # Yahoo 台股資料偶爾會少一天：先用證交所官方資料補齊，再檢查是否仍有缺漏（與 floor_alert.py 一致）
     df, data_note, twse_ok, official_days = patch_with_twse(df, "0050")
