@@ -1299,14 +1299,17 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
 
         const pct = q.pct;
         const lastDate = DATES[DATES.length - 1];
-        const fresh = q.sdate === lastDate;          // 這場夜盤是在 0050 最新收盤之後
+        // Yahoo 收盤後會把週末／假日前那場夜盤標成「下一個交易日 05:00」→ 日期會比最新收盤晚，仍是同一場
+        const ended = (q.time || '').startsWith('050000');
+        const fresh = q.sdate === lastDate || (ended && q.sdate > lastDate);   // 這場夜盤是在 0050 最新收盤之後
+        const sday = fresh ? lastDate : q.sdate;
         $('nightPrice').textContent = q.price.toLocaleString() + '（' + (q.contract || '近月') + '）';
         $('nightChg').innerHTML = pctTxt(pct) + ` <span style="color:#64748b">vs 日盤結算 ${{q.ref ? q.ref.toLocaleString() : '--'}}</span>`;
         const src = q.source === 'yahoo' ? '｜來源：Yahoo 備援' : '';
         const t = (q.time || '').replace(/^([0-9]{{2}})([0-9]{{2}}).*/, '$1:$2');
         $('nightHead').textContent = (nightSession()
-          ? `🌙 台指期夜盤即時（${{md(q.sdate)}} 15:00 起，報價 ${{t}}，每 60 秒更新）`
-          : `🌙 最近一場夜盤（${{md(q.sdate)}} 15:00 ~ 隔天 05:00，收在 ${{t}}）`) + src;
+          ? `🌙 台指期夜盤即時（${{md(sday)}} 15:00 起，報價 ${{t}}，每 60 秒更新）`
+          : `🌙 最近一場夜盤（${{md(sday)}} 15:00 ~ 隔天 05:00，收在 ${{t}}）`) + src;
 
         if (fresh) $('sigNight').innerHTML = pctTxt(pct);
         if (!fresh) {{
