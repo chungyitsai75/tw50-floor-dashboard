@@ -9,16 +9,12 @@ import pandas as pd
 # ================= 參數設定 =================
 ETF_TICKER = "0050.TW"
 ETF_FLOOR_THRESHOLD = -4.89    # 0050 固定月線負乖離門檻 (%)
-ETF_BB_POS_THRESHOLD = -10.0   # 0050 布林位階門檻 (-10 代表下軌)
-VOL_MULTIPLIER = 2.0           # 紅 ▲：爆量倍數門檻 (前 20 日均量的 2.0 倍)
-TRIAL_VOL_MULTIPLIER = 1.5     # 橘 ●：出量倍數門檻 (前 20 日均量的 1.5 倍)
+VOL_MULTIPLIER = 2.0           # 爆量倍數門檻 (前 20 日均量的 2.0 倍)
 ETF_PERIOD = "10y"             # 0050 回測期間（與 floor_alert.py 一致）
 STOCK_SCAN_PERIOD = "10y"      # 個股資料期間（與 floor_alert.py 的 STOCK_PERIOD 一致）
 STOCK_ROLLING_DAYS = 250       # 個股地板線滾動天數（含當天，與 floor_alert.py 一致）
 MIN_NEG_SAMPLES = 20           # 個股負乖離最低樣本數（與 floor_alert.py 一致）
 QUANTILE_LEVEL = 0.05          # 純負乖離第 5 百分位數 (即第 95% 極端負乖離)
-ETF_FWD_HOLDS = [60, 120]      # 0050 訊號統計：訊號日買進後持有的交易日數（與 floor_alert.py 一致）
-COST_PCT = 0.1425 * 2 + 0.1    # 0050 統計扣除的來回成本 %（與 floor_alert.py 一致）
 LIVE_QUOTE_URL = "https://tw50-quote.chungyitsai75.workers.dev/"            # Cloudflare Worker 網址（盤中即時報價用）；留空則不顯示即時區塊
 
 # ====================================================================================
@@ -307,47 +303,6 @@ def build_market_counts(hit_map: dict, strong_map: dict) -> tuple:
 # ==============================================================================================================================
 
 
-def calc_fwd_stats(df: pd.DataFrame, signal_series: pd.Series, holds: list = ETF_FWD_HOLDS) -> str:
-    """0050 訊號統計（與 floor_alert.py 完全一致）：所有訊號日買進後持有 N 交易日的勝率／平均報酬（扣成本），附任意日基準"""
-    valid = df["MA20"].notna()
-    sig = signal_series.fillna(False).astype(bool)
-    lines = []
-    for h in holds:
-        fwd = (df["Close"].shift(-h) / df["Close"] - 1) * 100 - COST_PCT
-        base = fwd[valid].dropna()
-        hit = fwd[sig & valid].dropna()
-        base_txt = f"任意日 {(base > 0).mean() * 100:.0f}%/{base.mean():+.1f}%" if len(base) else "任意日 無資料"
-        if len(hit) == 0:
-            lines.append(f"抱{h}日：無觸發紀錄（{base_txt}）")
-        else:
-            lines.append(
-                f"抱{h}日：勝率 {(hit > 0).mean() * 100:.0f}%、均報 {hit.mean():+.1f}%"
-                f"（{len(hit)}天｜{base_txt}）"
-            )
-    mask = (sig & valid).reindex(df.index, fill_value=False).to_numpy()
-    ev = signal_events(df.index[mask], df.index)
-    if ev["days"]:
-        lines.append(f"去重：{ev['days']} 天＝{ev['waves']} 波（間隔 {EVENT_GAP_DAYS} 交易日內算同一波）｜最近觸發 {ev['last']}")
-    return "\n".join(lines)
-
-
-EVENT_GAP_DAYS = 20   # 去重事件：與上一個訊號日相隔 ≤ 20 個交易日視為同一波（與夜盤「事件首日」同邏輯）
-
-
-def signal_events(sig_dates, all_index) -> dict:
-    """把訊號日去重成「波」：股災連續觸發的天數只算一波，避免只看天數誤判（網頁顯示用，不影響勝率計算）"""
-    if len(sig_dates) == 0:
-        return {"days": 0, "waves": 0, "last": ""}
-    pos = pd.Index(all_index).get_indexer(sig_dates)
-    pos = pos[pos >= 0]
-    waves, prev = 0, None
-    for p in pos:
-        if prev is None or p - prev > EVENT_GAP_DAYS:
-            waves += 1
-        prev = p
-    return {"days": int(len(sig_dates)), "waves": waves, "last": pd.Timestamp(sig_dates[-1]).strftime("%Y/%m/%d")}
-
-
 def _kd_last(df) -> float:
     """0050 最後一天的日 KD(9,3,3) K 值（夜盤區塊的參考標示用）"""
     try:
@@ -387,157 +342,61 @@ def ref_limit_price(close: float) -> float:
 
 
 def signal_history(etf_df: pd.DataFrame, hit_cnt: pd.Series) -> dict:
-    """過去每一波訊號的表現（每波先取平均，再看漲跌），以及同期任意一天買的平均"""
+    """過去每一波訊號的表現（每波先取平均再比較），以及同期任意一天買的平均。未扣交易成本"""
     out = {"any": None, 1: None, 2: None, "since": ""}
     if hit_cnt.empty or not (hit_cnt > 0).any():
         return out
     cnt = hit_cnt.reindex(etf_df.index).fillna(0)
     ret = (etf_df["Close"].shift(-SIGNAL_HOLD) / etf_df["Open"] - 1) * 100
+    # 買進當天起 SIGNAL_HOLD 個交易日內，最低價比買進價低多少
+    low = etf_df["Low"][::-1].rolling(SIGNAL_HOLD).min()[::-1]
+    dip = (low / etf_df["Open"] - 1) * 100
     start = hit_cnt.index[hit_cnt > 0][0]
     in_range = np.asarray(etf_df.index >= start)
     out["any"] = float(ret[in_range].mean())
     out["since"] = str(pd.Timestamp(start).year)
-    base = cnt >= SIGNAL_CNT
-    for lv, mask in ((1, base), (2, base & (etf_df["Bias20"] <= STRONG_BIAS))):
-        buy = mask.shift(1, fill_value=False).to_numpy() & in_range      # 訊號隔一個交易日買
+
+    def group(mask):
         waves, last = [], None
-        for i in np.flatnonzero(buy):
+        for i in np.flatnonzero(mask):
             if last is None or i - last > SIGNAL_GAP:
                 waves.append([])
-            waves[-1].append(ret.iloc[i])
+            waves[-1].append(i)
             last = i
-        done = [float(np.mean(w)) for w in waves if not np.isnan(w).any()]
-        out[lv] = {"waves": len(waves), "done": len(done), "up": sum(x > 0 for x in done),
-                   "min": min(done) if done else None}
+        return waves
+
+    base = cnt >= SIGNAL_CNT
+    for lv, sig in ((1, base), (2, base & (etf_df["Bias20"] <= STRONG_BIAS))):
+        sig_days = np.flatnonzero(sig.to_numpy() & in_range)
+        buys = group(sig.shift(1, fill_value=False).to_numpy() & in_range)      # 訊號隔一個交易日買
+        done = [w for w in buys if not ret.iloc[w].isna().any()]
+        avg = [float(ret.iloc[w].mean()) for w in done]
+        dips = [-float(dip.iloc[w].min()) for w in done]        # 每波取買在最差那天
+        out[lv] = {"waves": len(group(sig.to_numpy() & in_range)), "days": len(sig_days),
+                   "last": pd.Timestamp(etf_df.index[sig_days[-1]]).strftime("%Y/%m/%d") if len(sig_days) else "",
+                   "done": len(done), "up": sum(x > 0 for x in avg), "beat": sum(x > out["any"] for x in avg),
+                   "avg": float(np.mean(avg)) if avg else None, "min": min(avg) if avg else None,
+                   "dip": (max(min(dips), 0.0), max(max(dips), 0.0)) if dips else None}
     return out
 
 
 def signal_history_text(hist: dict, level: int) -> str:
     st = hist.get(max(level, 1))
-    if not st or not st["done"]:
+    if not st:
         return "歷史資料不足，暫無統計"
     if level == 0:
-        return f"這個訊號很少見，{hist['since']} 年至今只有 {st['waves']} 波"
-    up = "都上漲" if st["up"] == st["done"] else f"有 {st['up']} 波上漲"
-    low = f"最少的一波約 {st['min']:+.0f}%"
-    return f"過去 {st['done']} 波抱 {SIGNAL_HOLD} 個交易日{up}，{low}；任意一天買平均 {hist['any']:+.0f}%"
+        if not st["days"]:
+            return f"{hist['since']} 年至今還沒出現過大跌訊號"
+        return (f"平常大多沒有訊號。{hist['since']} 年至今，大跌訊號只出現過 {st['waves']} 波（共 {st['days']} 天），"
+                f"最近一次是 {st['last']}")
+    if not st["done"]:
+        return "歷史資料不足，暫無統計"
+    n = st["done"]
+    up = f"{n} 波都上漲" if st["up"] == n else f"{st['up']} 波上漲、{n - st['up']} 波下跌"
+    beat = f"{n} 波都贏過" if st["beat"] == n else f"{n} 波中 {st['beat']} 波贏過"
+    return (f"過去 {n} 波，半年後（{SIGNAL_HOLD} 個交易日）{up}：平均 {st['avg']:+.0f}%，最差 {st['min']:+.0f}%，"
+            f"期間曾再跌 {st['dip'][0]:.0f}%～{st['dip'][1]:.0f}%。同期隨便挑一天買平均 {hist['any']:+.0f}%，{beat}")
 # ==============================================================================================================================
-
-
-# ================= 台指期夜盤歷史（期交所盤後資料，給網頁夜盤區塊判斷「同一波下跌」用） =================
-# 期交所「期貨每日交易行情」：盤後時段標在「所屬的下一個交易日」（T 日盤後 = T-1 15:00 ~ T 05:00）
-# 夜盤漲跌% = T 日盤後收盤 ÷ 同合約 T-1 日盤結算價 − 1（與 backtest_night2.py 定義相同）
-# 歷史記錄 night_history.json：先讀回「已發佈網站」上的舊檔，再合併最近約 20 天的新資料（某天失敗下次會自動補回）
-TAIFEX_DOWN_URL = "https://www.taifex.com.tw/cht/3/futDataDown"
-NIGHT_HISTORY_URL = "https://chungyitsai75.github.io/tw50-floor-dashboard/night_history.json"
-NIGHT_HISTORY_FILE = "night_history.json"
-NIGHT_KEEP = 40                 # 保留最近 40 個交易日
-NIGHT_SIG = -1.5                # 夜盤大跌門檻 %
-NIGHT_HEAVY = -2.0              # 夜盤重挫門檻 %
-NIGHT_EVENT_DAYS = 20           # 事件首日起算 20 個交易日內算「同一波下跌」
-
-
-def _taifex_tx_recent(days: int = 20) -> list:
-    """向期交所下載最近 days 個日曆天的台指期（TX）行情，算出每天的夜盤漲跌"""
-    import io
-    import time as _time
-    import urllib.parse
-    today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
-    start = today - pd.Timedelta(days=days)
-    data = urllib.parse.urlencode({
-        "down_type": "1", "commodity_id": "TX", "commodity_id2": "",
-        "queryStartDate": start.strftime("%Y/%m/%d"), "queryEndDate": today.strftime("%Y/%m/%d"),
-    }).encode()
-    raw = None
-    for k in range(3):
-        try:
-            req = _twse_urlreq.Request(TAIFEX_DOWN_URL, data=data, headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131 Safari/537.36",
-                "Referer": "https://www.taifex.com.tw/cht/3/futDailyMarketView"})
-            with _twse_urlreq.urlopen(req, timeout=20) as r:
-                raw = r.read()
-            break
-        except Exception as e:
-            print(f"⚠️ 期交所夜盤資料下載失敗（第 {k + 1} 次）：{e}")
-            _time.sleep(3)
-    if raw is None:
-        return []
-    txt = raw.decode("cp950", errors="replace")
-    df = pd.read_csv(io.StringIO(txt), dtype=str, index_col=False)
-    df.columns = [c.strip() for c in df.columns]
-    if "交易時段" not in df.columns:
-        raise RuntimeError("期交所回傳格式不符：" + txt[:120])
-    df = df[df["契約"].astype(str).str.strip() == "TX"].copy()
-    df["到期"] = df["到期月份(週別)"].astype(str).str.strip()
-    df = df[df["到期"].str.fullmatch(r"\d{6}")]
-    df["日期"] = pd.to_datetime(df["交易日期"].astype(str).str.strip(), format="%Y/%m/%d", errors="coerce")
-    df["時段"] = df["交易時段"].astype(str).str.strip()
-    for c in ("收盤價", "結算價", "成交量"):
-        df[c] = pd.to_numeric(df[c].astype(str).str.replace(",", "").str.strip(), errors="coerce")
-    day = df[df["時段"] == "一般"]
-    night = df[(df["時段"] == "盤後") & (df["成交量"] > 0)].dropna(subset=["收盤價"])
-    days = sorted(day["日期"].dropna().unique())
-    settle = day.set_index(["日期", "到期"])["結算價"]
-    rows = []
-    for d, g in night.groupby("日期"):
-        prev = [x for x in days if x < d]
-        if not prev:
-            continue
-        p = prev[-1]
-        best = g.sort_values("成交量", ascending=False).iloc[0]
-        base = settle.get((p, best["到期"]), np.nan)
-        if not np.isfinite(base) or base <= 0:
-            continue
-        rows.append({"date": d.strftime("%Y%m%d"), "prev": pd.Timestamp(p).strftime("%Y%m%d"),
-                     "contract": best["到期"], "settle_prev": float(base), "close": float(best["收盤價"]),
-                     "pct": round((float(best["收盤價"]) / float(base) - 1) * 100, 3)})
-    return rows
-
-
-def fetch_night_history() -> tuple:
-    """回傳 (夜盤歷史 list（舊→新）, 狀態說明)；並把合併後的結果寫成 night_history.json 一起發佈"""
-    old = []
-    try:
-        req = _twse_urlreq.Request(NIGHT_HISTORY_URL + f"?t={int(datetime.now().timestamp())}", headers={"User-Agent": "Mozilla/5.0"})
-        with _twse_urlreq.urlopen(req, timeout=15) as r:
-            old = json.loads(r.read().decode("utf-8")).get("rows", [])
-    except Exception as e:
-        print(f"ℹ️ 讀不到已發佈的 night_history.json（第一次執行屬正常）：{e}")
-    try:
-        new = _taifex_tx_recent(20)
-        note = "期交所" if new else ""
-    except Exception as e:
-        print(f"⚠️ 期交所夜盤資料解析失敗：{e}")
-        new, note = [], ""
-    merged = {r["date"]: r for r in old}
-    merged.update({r["date"]: r for r in new})
-    rows = [merged[k] for k in sorted(merged)][-NIGHT_KEEP:]
-    if not new:
-        note = "期交所暫時無法取得，沿用前次資料" if rows else ""
-    try:
-        with open(NIGHT_HISTORY_FILE, "w", encoding="utf-8") as f:
-            json.dump({"updated": datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M"),
-                       "rows": rows}, f, ensure_ascii=False, indent=1)
-    except Exception as e:
-        print(f"⚠️ 寫入 night_history.json 失敗：{e}")
-    print(f"✅ 夜盤歷史：{len(rows)} 天（{note or '無資料'}）")
-    return rows, note
-
-
-def night_event(rows: list) -> dict:
-    """事件首日：由舊往新掃描，夜盤 ≤ −1.5% 且距目前事件首日已超過 20 個交易日（或還沒有事件）才算新事件"""
-    start_i, last_sig = None, None
-    for i, r in enumerate(rows):
-        if r["pct"] <= NIGHT_SIG:
-            last_sig = i
-            if start_i is None or i - start_i >= NIGHT_EVENT_DAYS:
-                start_i = i
-    if start_i is None:
-        return {}
-    return {"start": rows[start_i]["date"], "start_pct": rows[start_i]["pct"],
-            "last": rows[last_sig]["date"], "last_pct": rows[last_sig]["pct"],
-            "days_since_start": len(rows) - start_i}       # 首日當天算第 1 個交易日
-# ==============================================================================================================
 
 
 def fetch_0050():
@@ -569,68 +428,19 @@ def fetch_0050():
     df["Vol_Ratio"] = df["Vol_Lots"] / df["Vol_MA20"]
     df["Pct"] = df["Close"].pct_change() * 100
 
-    # 近 10 年訊號統計（與 floor_alert.py 完全一致）
-    not_limit_down_all = df["Pct"] > -9.5
-    extreme_sig_all = (
-        (df["Bias20"] <= ETF_FLOOR_THRESHOLD)
-        & (df["BB_Pos"] <= ETF_BB_POS_THRESHOLD)
-        & (df["Vol_Ratio"] >= VOL_MULTIPLIER)
-        & not_limit_down_all
-    )
-    trial_sig_all = (
-        (df["Bias20"] <= ETF_FLOOR_THRESHOLD)
-        & (df["Vol_Ratio"] >= TRIAL_VOL_MULTIPLIER)
-        & (~extreme_sig_all)
-        & not_limit_down_all
-    )
-    extreme_win_str = calc_fwd_stats(df, extreme_sig_all)
-    trial_win_str = calc_fwd_stats(df, trial_sig_all)
-
     # 圖表顯示最近 5 年（約 1250 個交易日），維持手機與網頁流暢度
     # 只排除指標還算不出來的前段資料，不因其他欄位缺值就整列刪掉最新一天
     df_valid = df.dropna(subset=["Close", "MA20", "STD20", "Vol_MA20"]).tail(1250).copy()
     latest = df_valid.iloc[-1]
 
-    extreme_df = df_valid[extreme_sig_all.reindex(df_valid.index, fill_value=False)]
-    trial_df = df_valid[trial_sig_all.reindex(df_valid.index, fill_value=False)]
-
     close = float(latest["Close"])
     ma20 = float(latest["MA20"])
     floor_p = float(latest["Floor_Price"])
-    bb_low = float(latest["BB_Lower"])
-    target_p = min(floor_p, bb_low)
     bias = float(latest["Bias20"])
-    bb_pos = float(latest["BB_Pos"])
     vol_lots = float(latest["Vol_Lots"])
     vol_ma20 = float(latest["Vol_MA20"])
     vol_ratio = float(latest["Vol_Ratio"])
     pct = float(latest["Pct"])
-
-    is_bias_hit = bias <= ETF_FLOOR_THRESHOLD
-    is_bb_hit = bb_pos <= ETF_BB_POS_THRESHOLD
-    is_vol_extreme = vol_ratio >= VOL_MULTIPLIER
-    is_vol_trial = vol_ratio >= TRIAL_VOL_MULTIPLIER
-    is_limit_down = pct <= -9.5
-
-    if is_bias_hit and is_bb_hit and is_vol_extreme:
-        if is_limit_down:
-            status_text, status_cls = "⚠️ 疑似跌停", "badge-amber"
-        else:
-            status_text, status_cls = f"🔴 地板＋下軌＋{VOL_MULTIPLIER} 倍爆量同時成立（紅 ▲）", "badge-red"
-    elif is_bias_hit and is_bb_hit and not is_limit_down:
-        # 已到下軌價但量不足
-        status_text, status_cls = f"🟡 已到下軌價，未爆量（量比 {vol_ratio:.2f}x，門檻 {VOL_MULTIPLIER}x）", "badge-amber"
-    elif is_bias_hit and is_vol_trial:
-        if is_limit_down:
-            status_text, status_cls = "⚠️ 疑似跌停", "badge-amber"
-        else:
-            status_text, status_cls = f"🟡 踩地板＋{TRIAL_VOL_MULTIPLIER} 倍出量（橘 ●）", "badge-amber"
-    elif is_bias_hit:
-        status_text, status_cls = f"🟡 已踩地板線，量能未達 {TRIAL_VOL_MULTIPLIER} 倍", "badge-amber"
-    else:
-        diff = close - floor_p
-        status_text = f"⚪ 未達地板線（還差 {diff:.2f} 元）"
-        status_cls = "badge-gray"
 
     chart_data = {
         "dates": [d.strftime("%Y-%m-%d") for d in df_valid.index],
@@ -641,10 +451,6 @@ def fetch_0050():
         "bb_lower": [round(float(x), 2) for x in df_valid["BB_Lower"]],
         "vol": [round(float(x)) for x in df_valid["Vol_Lots"]],
         "vol_ma20": [round(float(x)) for x in df_valid["Vol_MA20"]],
-        "extreme_dates": [d.strftime("%Y-%m-%d") for d in extreme_df.index],
-        "extreme_prices": [round(float(x), 2) for x in extreme_df["Close"]],
-        "trial_dates": [d.strftime("%Y-%m-%d") for d in trial_df.index],
-        "trial_prices": [round(float(x), 2) for x in trial_df["Close"]],
     }
 
     summary = {
@@ -655,20 +461,12 @@ def fetch_0050():
         "bias": round(bias, 2),
         "floor_threshold": round(ETF_FLOOR_THRESHOLD, 2),
         "floor_p": round(floor_p, 2),
-        "bb_pos": round(bb_pos, 2),
-        "target_p": round(target_p, 2),
         "vol_lots": round(vol_lots),
         "vol_ma20": round(vol_ma20),
         "vol_ratio": round(vol_ratio, 2),
-        "status_text": status_text,
-        "status_cls": status_cls,
-        "extreme_count_5y": len(extreme_df),
-        "trial_count_5y": len(trial_df),
-        "extreme_win_str": extreme_win_str,
-        "trial_win_str": trial_win_str,
         "data_note": data_note,
         "missing_str": missing_str,
-        "df": df,                        # 算全市場恐慌訊號的歷史表現用
+        "df": df,                        # 算大跌訊號的歷史表現用
         "official_days": official_days if twse_ok else None,
         # 盤中即時估算用：最近 20 天收盤（含日期），網頁端用「前 19 天 + 即時價」估今天月線
         "recent_closes": [round(float(x), 4) for x in df["Close"].dropna().tail(20)],
@@ -785,7 +583,7 @@ def fetch_tw50(official_days: set = None):
 
 
 def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str="", list_warn="",
-                  sig_hist=None, night_rows=None, night_note=""):
+                  sig_hist=None):
     tw_tz = timezone(timedelta(hours=8))
     now_tw = datetime.now(tw_tz)
     updated_at = now_tw.strftime("%Y-%m-%d %H:%M (台北時間)")
@@ -815,19 +613,21 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
         sig_title, sig_cls = "資料不完整，暫不判斷", "sig-na"
     else:
         sig_title, sig_cls = (("沒有大跌訊號", "sig-0"), ("大跌訊號出現", "sig-1"), ("強烈大跌訊號", "sig-2"))[level]
+    strong_p = etf["ma20"] * (1 + STRONG_BIAS / 100)
+
+    def gap_txt(target):
+        g = (1 - target / etf["close"]) * 100
+        return f"再跌 {g:.1f}%" if g > 0 else "已跌破"
+
+    ref_html, price_note = "", f"要同時有 {SIGNAL_CNT} 檔踩地板才算訊號"
     if level > 0 and not data_bad:
-        price_label, price_val = "參考委託價（下一個交易日）", f"{ref_limit_price(etf['close']):.2f}"
-        price_sub = f"收盤 {etf['close']:.2f} +{REF_LIMIT_PCT:.0f}%，不保證買得到"
-    else:
-        price_label, price_val = "地板價", f"{etf['floor_p']:.2f}"
-        gap_pct = (1 - etf["floor_p"] / etf["close"]) * 100
-        price_sub = (f"收盤 {etf['close']:.2f}，再跌約 {gap_pct:.1f}% 會到" if gap_pct > 0
-                     else f"收盤 {etf['close']:.2f}，已低於地板價")
+        ref_html = (f'<div class="lv"><span>參考委託價 <small>收盤 +{REF_LIMIT_PCT:.0f}%</small></span>'
+                    f'<b>{ref_limit_price(etf["close"]):.2f}</b><small>下一個交易日</small></div>')
+        price_note = "參考委託價不保證買得到"
+    pct_cls = "up" if etf["pct"] > 0 else ("down" if etf["pct"] < 0 else "")
     sig_hist_txt = "" if data_bad else signal_history_text(sig_hist, level)
     sig_date = f"{int(etf['date'][5:7])}/{int(etf['date'][8:10])} 收盤"
     k_txt = "--" if etf.get("k_last") is None else f"{etf['k_last']:.1f}"
-    bar_w = min(100, total_hit / max(len(tw50_rows), 1) * 100)
-    bar_mark = min(100, SIGNAL_CNT / max(len(tw50_rows), 1) * 100)
 
     data_warn_html = ""
     if etf["missing_str"]:
@@ -873,15 +673,7 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     }}
     .fresh-ok {{ display: block; background: var(--green-bg); color: var(--green-txt); }}
     .fresh-stale {{ display: block; background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }}
-    .live {{
-      display: none; border: 1px dashed #94a3b8; border-radius: 10px; padding: 10px 14px;
-      margin: 0 0 12px; background: #f8fafc;
-    }}
     .live-head {{ font-size: 0.8rem; color: var(--muted); margin-bottom: 6px; }}
-    .live-row {{ display: flex; flex-wrap: wrap; gap: 6px 22px; align-items: baseline; }}
-    .live-price {{ font-size: 1.5rem; font-weight: 700; }}
-    .live-item {{ font-size: 0.88rem; }}
-    .live-item b {{ font-weight: 700; }}
     .container {{ max-width: 1120px; margin: 16px auto; padding: 0 14px 40px; }}
     .card {{
       background: var(--card); border-radius: 12px; padding: 16px;
@@ -906,23 +698,8 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       background: #fffbeb; border: 1px solid #fde68a; color: #92400e;
       border-radius: 8px; padding: 8px 12px; margin-bottom: 12px; font-size: 0.84rem;
     }}
-    .grid {{ display: grid; gap: 10px; }}
-    .grid-5 {{ grid-template-columns: repeat(5, 1fr); }}
-    .grid-2 {{ grid-template-columns: repeat(2, 1fr); margin-top: 10px; }}
-    .kpi {{
-      background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
-    }}
-    .kpi-trial {{ background: #fff7ed; border-color: #fed7aa; }}
-    .kpi-extreme {{ background: #fef2f2; border-color: #fecaca; }}
-    .kpi-label {{ font-size: 0.78rem; color: var(--muted); }}
-    .kpi-val {{ font-size: 1.25rem; font-weight: 700; margin-top: 2px; white-space: nowrap; }}
-    .kpi-sub {{ font-size: 0.76rem; color: var(--muted); margin-top: 4px; line-height: 1.45; }}
-    .kpi-price {{ display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }}
-    .kpi-price .kpi-val {{ font-size: 1.6rem; }}
     .up {{ color: #dc2626; }} .down {{ color: #16a34a; }}
     td.fwd {{ text-align: left; }}
-    .live.night {{ background: #f5f3ff; border-color: #ddd6fe; margin-top: 8px; display: none; }}
-    .night-state {{ font-weight: 700; margin: 4px 0 6px; font-size: 1rem; }}
     .mover-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }}
     .mover-grid h4 {{ margin: 0 0 6px; font-size: 0.95rem; }}
     .mover-grid table {{ width: 100%; min-width: 0; }}
@@ -938,22 +715,21 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     .tag-bad {{ background: #dcfce7; color: #15803d; }}
     .tag-na {{ background: #f1f5f9; color: #475569; border: 1px solid #e2e8f0; }}
     .muted {{ color: #94a3b8; }}
-    .sig-top {{ display: flex; justify-content: space-between; align-items: center; gap: 4px 16px; flex-wrap: wrap; }}
-    .sig-note {{ font-size: 0.82rem; color: var(--muted); line-height: 1.7; }}
-    .sig-head {{ margin: 10px 0 14px; padding: 14px 16px; border-radius: 10px; font-size: 1.45rem; font-weight: 700; }}
+    .sig-card {{ padding: 0; overflow: hidden; }}
+    .sr {{ display: flex; flex-wrap: wrap; gap: 4px 22px; align-items: baseline; padding: 11px 16px; border-bottom: 1px solid var(--border); font-size: 0.95rem; }}
+    .sr:last-child {{ border-bottom: 0; }}
+    .sr-sp {{ justify-content: space-between; }}
+    .sr small, .sr-ref, .sr-hist {{ font-size: 0.83rem; color: #64748b; line-height: 1.65; }}
+    .sr-hist {{ color: #334155; }}
+    .sr-col {{ display: block; }}
+    .sig-title {{ font-size: 1.35rem; font-weight: 700; }}
+    .sig-head b {{ font-size: 1.2rem; }}
+    .lv {{ display: grid; grid-template-columns: minmax(0, 1fr) 70px 92px; gap: 8px; align-items: baseline; padding: 3px 0; }}
+    .lv > :nth-child(n+2) {{ text-align: right; }}
     .sig-0 {{ background: var(--green-bg); color: var(--green-txt); }}
     .sig-1 {{ background: var(--amber-bg); color: var(--amber-txt); }}
     .sig-2 {{ background: var(--red-bg); color: var(--red-txt); }}
     .sig-na {{ background: #e2e8f0; color: #334155; }}
-    .sig-big {{ font-size: 1.7rem; font-weight: 700; }}
-    .sig-track {{ position: relative; height: 14px; border-radius: 7px; background: #e2e8f0; margin: 10px 0 6px; }}
-    .sig-fill {{ height: 14px; border-radius: 7px; background: #16a34a; }}
-    .sig-fill.sig-1 {{ background: #f59e0b; }} .sig-fill.sig-2 {{ background: #dc2626; }} .sig-fill.sig-na {{ background: #94a3b8; }}
-    .sig-mark {{ position: absolute; top: -5px; height: 24px; border-left: 3px solid var(--navy); }}
-    .sig-goal {{ position: relative; height: 20px; font-size: 0.8rem; color: var(--navy); }}
-    .sig-goal span {{ position: absolute; transform: translateX(-50%); white-space: nowrap; }}
-    .sig-price {{ border: 1px solid var(--border); border-radius: 10px; padding: 10px 14px; margin: 12px 0; }}
-    .sig-ref {{ display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 0.84rem; color: #475569; border-top: 1px solid var(--border); margin-top: 10px; padding-top: 10px; }}
     #chart {{ width: 100%; height: 460px; }}
     .controls {{
       display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; align-items: center;
@@ -961,7 +737,7 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     .range-bar {{ display: flex; gap: 6px; margin: 0 0 6px; flex-wrap: wrap; }}
     .rbtn {{
       border: 1px solid var(--border); background: #f1f5f9; color: var(--text);
-      padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 0.82rem;
+      padding: 4px 12px; border-radius: 6px; cursor: pointer; font-size: 0.82rem; white-space: nowrap; flex-shrink: 0;
     }}
     .rbtn.active {{ background: var(--navy); color: #fff; border-color: var(--navy); }}
     .btn {{
@@ -981,120 +757,47 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
     tr.row-strong {{ background: var(--red-bg); color: var(--red-txt); font-weight: 700; }}
     tr.row-floor {{ background: var(--amber-bg); color: var(--amber-txt); font-weight: 600; }}
     @media (max-width: 900px) {{
-      .grid-5 {{ grid-template-columns: repeat(3, 1fr); }}
-    }}
+      }}
     @media (max-width: 640px) {{
-      .grid-5 {{ grid-template-columns: repeat(2, 1fr); }}
-      .grid-5 .kpi:last-child {{ grid-column: span 2; }}
-      .grid-2 {{ grid-template-columns: 1fr; }}
-      #chart {{ height: 380px; }}
+          #chart {{ height: 380px; }}
       .search-input {{ margin-left: 0; width: 100%; }}
     }}
   </style>
 </head>
 <body>
   <header>
-    <h1>📊 台股「地板股 + 布林通道 + 量能」盤後儀表板</h1>
+    <h1>📊 0050 大跌訊號儀表板</h1>
     <p>資料基準日：{etf['date']} ｜ 網頁產生於：{updated_at} ｜ 觸發方式：{trigger_label}<br/>資料來源：{etf['data_note']}</p>
   </header>
 
   <div class="container">
     <div id="freshBar" class="fresh-bar"></div>
     {data_warn_html}
-    <!-- 0050 大跌訊號 -->
-    <div class="card" id="signalCard">
-      <div class="sig-top sig-note"><span>0050 大跌訊號</span><span>{sig_date}</span></div>
-      <div class="sig-head {sig_cls}">{sig_title}</div>
-      <div class="sig-top"><span>台灣 50 踩地板檔數</span><span><span class="sig-big">{total_hit}</span> / {len(tw50_rows)} 檔</span></div>
-      <div class="sig-track"><div class="sig-fill {sig_cls}" style="width:{bar_w:.1f}%"></div><div class="sig-mark" style="left:{bar_mark:.1f}%"></div></div>
-      <div class="sig-goal"><span style="left:{bar_mark:.1f}%">達標 {SIGNAL_CNT} 檔</span></div>
-      <div class="sig-top" style="margin-top:8px;"><span>0050 離月線</span><span><strong>{etf['bias']:+.1f}%</strong> <span class="sig-note">（同時低於 {STRONG_BIAS:.0f}% 為強烈）</span></span></div>
-      <div class="sig-price sig-top"><div><div>{price_label}</div><div class="sig-note">{price_sub}</div></div><span class="sig-big">{price_val}</span></div>
-      <div class="sig-note">{sig_hist_txt}</div>
-      <div class="sig-note">歷史統計，僅供參考，不是投資建議。踩地板＝個股離月線的跌幅，已達自己近一年最深的 5%。</div>
-      <div class="sig-ref"><strong>參考指標（不是訊號）</strong><span>收盤 {etf['close']:.2f}</span><span>K 值 {k_txt}</span><span>量比 {etf['vol_ratio']:.1f} 倍</span><span>爆量踩地板 {vol_hit} 檔</span><span>夜盤 <span id="sigNight">15:00 後更新</span></span></div>
-    </div>
-
-    <!-- 0050 即時報價與指標 -->
-    <div class="card">
-      <div class="card-title">🎯 0050 (元大台灣50) 即時報價與指標</div>
-      <div class="badge {etf['status_cls']}">{etf['status_text']}</div>
-      <div id="liveBox" class="live">
-        <div class="live-head" id="liveHead">⏱ 盤中即時（參考，正式判斷以收盤後為準）</div>
-        <div class="live-row">
-          <span class="live-price" id="livePrice">--</span>
-          <span class="live-item" id="liveChg"></span>
-          <span class="live-item">即時乖離 <b id="liveBias">--</b></span>
-          <span class="live-item">距地板價 <b id="liveFloor">--</b></span>
-          <span class="live-item">距下軌價 <b id="liveAdd">--</b></span>
-        </div>
+    <!-- 0050 大跌訊號（結論以收盤資料為準；價格盤中即時更新） -->
+    <div class="card sig-card" id="signalCard">
+      <div class="sr sr-sp"><strong>0050 大跌訊號</strong><small>{sig_date}資料，{updated_short[-5:]} 更新</small></div>
+      <div class="sr sr-sp sig-head {sig_cls}"><span class="sig-title">{sig_title}</span><span>踩地板 <b>{total_hit}</b> / {len(tw50_rows)} 檔（達標 {SIGNAL_CNT} 檔）</span></div>
+      <div class="sr">
+        <span><span id="pLabel">收盤</span> <b id="pPrice">{etf['close']:.2f}</b> <span id="pChg" class="{pct_cls}">{etf['pct']:+.2f}%</span></span>
+        <span>月線 <b id="pMa">{etf['ma20']:.2f}</b></span>
+        <span>離月線 <b id="pBias">{etf['bias']:+.1f}%</b></span>
+        <span>量比 <b>{etf['vol_ratio']:.1f} 倍</b></span>
+        <small id="pNote"></small>
       </div>
-      <div id="nightBox" class="live night">
-        <div class="live-head" id="nightHead">🌙 台指期夜盤（讀取中…）</div>
-        <div class="night-state" id="nightState"></div>
-        <div class="live-row">
-          <span class="live-item">夜盤 <b id="nightPrice">--</b></span>
-          <span class="live-item" id="nightChg"></span>
-          <span class="live-item">0050 預估 <b id="nightEst">--</b></span>
-          <span class="live-item">距下軌價 <b id="nightAdd">--</b></span>
-          <span class="live-item">日 K 值 <b id="nightK">--</b></span>
-        </div>
-        <div class="live-head" id="nightEvent"></div>
-        <div class="live-head">預估價＝0050 最新收盤 ×（1＋夜盤漲跌）。夜盤看不到週末和長假的消息，長假後請看上方 0050 即時區塊；最終以收盤資料為準。</div>
+      <div class="sr sr-col">
+        <div class="lv"><span>地板價 <small>月線 {ETF_FLOOR_THRESHOLD:.2f}%</small></span><b id="lvFloor">{etf['floor_p']:.2f}</b><small id="lvFloorGap">{gap_txt(etf['floor_p'])}</small></div>
+        <div class="lv"><span>強烈價位 <small>月線 {STRONG_BIAS:.0f}%</small></span><b id="lvStrong">{strong_p:.2f}</b><small id="lvStrongGap">{gap_txt(strong_p)}</small></div>
+        {ref_html}
+        <small>{price_note}</small>
       </div>
-      <div class="rule-box">
-        <span><strong style="color:#dc2626;">紅 ▲：</strong>踩地板線 ({etf['floor_threshold']:.2f}%) + 破布林下軌 + 爆量 ≥ {VOL_MULTIPLIER}x</span>
-        <span><strong style="color:#ea580c;">橘 ●：</strong>踩地板線 + 出量 ≥ {TRIAL_VOL_MULTIPLIER}x</span>
-      </div>
-      <div class="grid grid-5">
-        <div class="kpi">
-          <div class="kpi-label">最新收盤價</div>
-          <div class="kpi-val">{etf['close']:.2f} 元</div>
-          <div class="kpi-sub"><span class="{'up' if etf['pct'] > 0 else ('down' if etf['pct'] < 0 else '')}">{etf['pct']:+.2f}%</span></div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">月線 (20MA)</div>
-          <div class="kpi-val">{etf['ma20']:.2f} 元</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">月線乖離</div>
-          <div class="kpi-val">{etf['bias']:.2f}%</div>
-          <div class="kpi-sub">門檻 {etf['floor_threshold']:.2f}%</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">布林位階</div>
-          <div class="kpi-val">{etf['bb_pos']:.2f}</div>
-          <div class="kpi-sub">門檻 {ETF_BB_POS_THRESHOLD:.0f}（下軌）</div>
-        </div>
-        <div class="kpi">
-          <div class="kpi-label">量比（對前20日均量）</div>
-          <div class="kpi-val">{etf['vol_ratio']:.2f}x</div>
-          <div class="kpi-sub">成交量 {etf['vol_lots']:,} 張</div>
-        </div>
-      </div>
-      <div class="grid grid-2">
-        <div class="kpi kpi-extreme">
-          <div class="kpi-label" style="color:#b91c1c;font-weight:700;">🔺 下軌價（地板＋下軌）</div>
-          <div class="kpi-price">
-            <div class="kpi-val" style="color:#dc2626;">{etf['target_p']:.2f} 元</div>
-            <div class="kpi-sub">紅 ▲ 另需爆量 ≥ {VOL_MULTIPLIER}x</div>
-          </div>
-          <div class="kpi-sub">近10年訊號後表現（扣成本）：<br/>{etf['extreme_win_str'].replace(chr(10), '<br/>')}</div>
-        </div>
-        <div class="kpi kpi-trial">
-          <div class="kpi-label" style="color:#c2410c;font-weight:700;">🟠 地板價（月線 {etf['floor_threshold']:.2f}%）</div>
-          <div class="kpi-price">
-            <div class="kpi-val" style="color:#ea580c;">{etf['floor_p']:.2f} 元</div>
-            <div class="kpi-sub">橘 ● 另需出量 ≥ {TRIAL_VOL_MULTIPLIER}x</div>
-          </div>
-          <div class="kpi-sub">近10年訊號後表現（扣成本）：<br/>{etf['trial_win_str'].replace(chr(10), '<br/>')}</div>
-        </div>
-      </div>
+      <div class="sr sr-hist">{sig_hist_txt}</div>
+      <div class="sr sr-ref"><span>參考：</span><span id="sigNight">夜盤 15:00 後更新</span><span>K 值 {k_txt}</span><span>爆量踩地板 {vol_hit} 檔</span></div>
+      <div class="sr sr-ref">踩地板＝個股離月線的跌幅，已達自己近一年最深的 5%。歷史統計未扣交易成本，僅供參考，不是投資建議</div>
     </div>
 
     <!-- 雙軸互動圖表 -->
     <div class="card">
-      <div class="card-title">📈 0050 量價雙軸圖 （近 5 年：紅 ▲ {etf['extreme_count_5y']} 天 ｜ 橘 ● {etf['trial_count_5y']} 天）</div>
+      <div class="card-title">📈 0050 走勢（近 5 年：大跌訊號 {len(chart_data["sig1_dates"])} 天，強烈訊號 {len(chart_data["sig2_dates"])} 天）</div>
       <div class="range-bar">
         <button class="rbtn" data-m="3" onclick="setRange(3, this)">3個月</button>
         <button class="rbtn active" data-m="12" onclick="setRange(12, this)">1年</button>
@@ -1175,173 +878,77 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       }}
     }} catch (e) {{ console.warn('freshness check failed', e); }} }})();
 
-    // ===== 盤中即時報價（透過 Cloudflare Worker 轉接證交所）=====
+    // ===== 0050 即時價格（只更新價格與價位；訊號結論以收盤資料為準）=====
     (function liveQuote() {{ try {{
       const URL_ = {json.dumps(LIVE_QUOTE_URL)};
       if (!URL_) return;
       const CLOSES = {json.dumps(etf['recent_closes'])};
       const DATES = {json.dumps(etf['recent_dates'])};
-      const BIAS_TH = {ETF_FLOOR_THRESHOLD}, BB_TH = {ETF_BB_POS_THRESHOLD};
-      const box = document.getElementById('liveBox');
+      const FLOOR = {ETF_FLOOR_THRESHOLD}, STRONG = {STRONG_BIAS};
       const $ = id => document.getElementById(id);
-      box.style.display = 'block';
-
-      function taipeiNow() {{
-        const tp = new Date(Date.now() + 8 * 3600 * 1000);
-        return {{ dow: tp.getUTCDay(), mins: tp.getUTCHours() * 60 + tp.getUTCMinutes() }};
-      }}
       function inSession() {{
-        const t = taipeiNow();
-        return t.dow >= 1 && t.dow <= 5 && t.mins >= 9 * 60 && t.mins <= 13 * 60 + 35;
+        const tp = new Date(Date.now() + 8 * 3600 * 1000);
+        const m = tp.getUTCHours() * 60 + tp.getUTCMinutes(), d = tp.getUTCDay();
+        return d >= 1 && d <= 5 && m >= 9 * 60 && m <= 13 * 60 + 35;
       }}
-      function color(v) {{ return v > 0 ? '#dc2626' : (v < 0 ? '#16a34a' : 'inherit'); }}
-      function gap(price, target) {{
-        const d = price - target;
-        return d <= 0 ? `已跌破（${{target.toFixed(2)}}）` : `還差 ${{d.toFixed(2)}} 元（${{target.toFixed(2)}}）`;
-      }}
+      const gap = (p, t) => p > t ? `再跌 ${{((1 - t / p) * 100).toFixed(1)}}%` : '已跌破';
 
       async function update() {{
         try {{
           const r = await fetch(URL_, {{ cache: 'no-store' }});
           const q = await r.json();
           if (!q.ok || !q.price) throw new Error(q.error || 'no price');
-          // 估今天月線：報價日期若已在資料裡（例如盤中手動產生網頁），就排除那一天再算
-          let base = CLOSES.slice();
-          if (DATES.length && DATES[DATES.length - 1] === q.date) base = base.slice(0, -1);
-          const win = base.slice(-19).concat([q.price]);
+          if (!q.date || q.date <= DATES[DATES.length - 1]) return;     // 已經是網頁裡的收盤資料，不用更新
+          const win = CLOSES.slice(-19).concat([q.price]);              // 前 19 天收盤＋現價，估今天月線
           const ma = win.reduce((a, b) => a + b, 0) / win.length;
-          const sd = Math.sqrt(win.reduce((a, b) => a + (b - ma) ** 2, 0) / win.length);
-          const bias = (q.price - ma) / ma * 100;
-          const floorP = ma * (1 + BIAS_TH / 100);
-          const addP = Math.min(floorP, ma + (BB_TH / 10) * 2 * sd);
-          const chg = q.prev ? (q.price / q.prev - 1) * 100 : null;
-          const closed = !inSession();
-
-          $('livePrice').textContent = q.price.toFixed(2) + ' 元';
-          $('liveChg').innerHTML = chg === null ? '' :
-            `<b style="color:${{color(chg)}}">${{chg > 0 ? '+' : ''}}${{chg.toFixed(2)}}%</b>`;
-          $('liveBias').textContent = bias.toFixed(2) + '%';
-          $('liveBias').style.color = bias <= BIAS_TH ? '#dc2626' : 'inherit';
-          $('liveFloor').textContent = gap(q.price, floorP);
-          $('liveAdd').textContent = gap(q.price, addP);
-          const t = (q.time || '').slice(0, 5);
-          const d = q.date ? `${{q.date.slice(4, 6)}}/${{q.date.slice(6, 8)}} ` : '';
-          const src = q.source === 'yahoo' ? '｜來源：Yahoo 備援' : '';
-          $('liveHead').textContent = (closed
-            ? `⏱ 最新報價 ${{d}}${{t}}（已收盤或非交易時間，正式判斷以收盤後為準）`
-            : `⏱ 盤中即時 ${{d}}${{t}}（每 30 秒更新，參考用，正式判斷以收盤後為準）`) + src;
-        }} catch (e) {{
-          $('liveHead').textContent = '⏱ 即時報價暫時無法取得（不影響下方盤後資料）';
-        }}
+          const bias = (q.price / ma - 1) * 100;
+          const floorP = ma * (1 + FLOOR / 100), strongP = ma * (1 + STRONG / 100);
+          $('pLabel').textContent = '現價';
+          $('pPrice').textContent = q.price.toFixed(2);
+          if (q.prev) {{
+            const chg = (q.price / q.prev - 1) * 100;
+            $('pChg').textContent = (chg > 0 ? '+' : '') + chg.toFixed(2) + '%';
+            $('pChg').className = chg > 0 ? 'up' : (chg < 0 ? 'down' : '');
+          }}
+          $('pMa').textContent = ma.toFixed(2);
+          $('pBias').textContent = (bias > 0 ? '+' : '') + bias.toFixed(1) + '%';
+          $('lvFloor').textContent = floorP.toFixed(2); $('lvFloorGap').textContent = gap(q.price, floorP);
+          $('lvStrong').textContent = strongP.toFixed(2); $('lvStrongGap').textContent = gap(q.price, strongP);
+          $('pNote').textContent = `${{q.date.slice(4, 6)}}/${{q.date.slice(6, 8)}} ${{(q.time || '').slice(0, 5)}} 報價`
+            + (q.source === 'yahoo' ? '（Yahoo 備援，約慢 20 分鐘）' : '') + '，月線為估算，量比為前一日';
+        }} catch (e) {{ console.warn('live quote', e); }}
       }}
       update();
       setInterval(() => {{ if (inSession()) update(); }}, 30000);
     }} catch (e) {{ console.warn('live quote failed', e); }} }})();
 
-    // ===== 台指期夜盤（15:00 ~ 05:00 每 60 秒更新；狀態由上往下判斷）=====
-    (function nightBox() {{ try {{
+    // ===== 台指期夜盤（參考用一行；15:00 ~ 05:00 每 60 秒更新）=====
+    (function nightLine() {{ try {{
       const URL_ = {json.dumps(LIVE_QUOTE_URL)};
       if (!URL_) return;
-      const CLOSES = {json.dumps(etf['recent_closes'])};
-      const DATES = {json.dumps(etf['recent_dates'])};
-      const K_LAST = {json.dumps(etf.get('k_last'))};
-      const HIST = {json.dumps(night_rows or [])};
-      const HIST_NOTE = {json.dumps(night_note)};
-      const BIAS_TH = {ETF_FLOOR_THRESHOLD}, BB_TH = {ETF_BB_POS_THRESHOLD};
-      const SIG = {NIGHT_SIG}, HEAVY = {NIGHT_HEAVY}, EVENT_DAYS = {NIGHT_EVENT_DAYS};
-      const $ = id => document.getElementById(id);
-      $('nightBox').style.display = 'block';
-      const md = s => s ? `${{s.slice(4, 6)}}/${{s.slice(6, 8)}}` : '';
-      const pctTxt = v => `<b style="color:${{v > 0 ? '#dc2626' : (v < 0 ? '#16a34a' : 'inherit')}}">${{v > 0 ? '+' : ''}}${{v.toFixed(2)}}%</b>`;
-      $('nightK').textContent = K_LAST === null ? '--' : K_LAST.toFixed(1);
-
+      const LAST = {json.dumps(etf['recent_dates'][-1])}, CLOSE = {json.dumps(etf['close'])};
+      const el = document.getElementById('sigNight');
       function nightSession() {{
         const tp = new Date(Date.now() + 8 * 3600 * 1000);
         const m = tp.getUTCHours() * 60 + tp.getUTCMinutes(), d = tp.getUTCDay();
         return (m >= 15 * 60 && d >= 1 && d <= 5) || (m <= 5 * 60 + 5 && d >= 2 && d <= 6);
       }}
-
-      // 事件首日：舊→新掃描；夜盤 ≤ −1.5% 且距目前首日 ≥ 20 個交易日（或還沒有事件）才開新事件
-      function eventInfo(rows) {{
-        let start = -1;
-        rows.forEach((r, i) => {{ if (r.pct <= SIG && (start < 0 || i - start >= EVENT_DAYS)) start = i; }});
-        return start < 0 ? null : {{ i: start, date: rows[start].date, pct: rows[start].pct, n: rows.length - start }};
-      }}
-
       async function update() {{
-        let q = null;
         try {{
           const r = await fetch(URL_ + (URL_.includes('?') ? '&' : '?') + 'night=1', {{ cache: 'no-store' }});
-          q = await r.json();
-          if (!q.ok || !q.price) throw new Error(q.error || '沒有夜盤成交');
-        }} catch (e) {{
-          q = null;
-          $('nightHead').textContent = '🌙 夜盤即時報價暫時無法取得（' + e.message + '）';
-        }}
-        // 歷史＋今晚（若今晚還不在歷史裡）
-        const rows = HIST.slice();
-        const lastHist = rows.length ? rows[rows.length - 1].date : '';
-        const liveIsNew = q && q.sdate && q.sdate >= lastHist;
-        if (liveIsNew) rows.push({{ date: 'live', pct: q.pct }});
-        const ev = eventInfo(rows);
-        if (!HIST.length) {{
-          $('nightEvent').textContent = '歷史夜盤暫時無法取得（無法判斷是否為同一波下跌）';
-        }} else if (ev) {{
-          const startTxt = ev.date === 'live' ? '今晚' : md(ev.date);
-          $('nightEvent').textContent = (ev.n <= EVENT_DAYS
-            ? `📌 同一波下跌：事件首日 ${{startTxt}}（${{ev.pct.toFixed(2)}}%），至今第 ${{ev.n}} 個交易日（20 個交易日內算同一波）`
-            : `上次夜盤大跌事件首日 ${{startTxt}}（${{ev.pct.toFixed(2)}}%），已超過 20 個交易日；下一次夜盤 ≤ ${{SIG}}% 算新事件`)
-            + (HIST_NOTE && HIST_NOTE !== '期交所' ? `（${{HIST_NOTE}}）` : '');
-        }} else {{
-          $('nightEvent').textContent = `近 ${{HIST.length}} 個交易日沒有夜盤 ≤ ${{SIG}}%`;
-        }}
-        if (!q) return;
-
-        const pct = q.pct;
-        const lastDate = DATES[DATES.length - 1];
-        // Yahoo 收盤後會把週末／假日前那場夜盤標成「下一個交易日 05:00」→ 日期會比最新收盤晚，仍是同一場
-        const ended = (q.time || '').startsWith('050000');
-        const fresh = q.sdate === lastDate || (ended && q.sdate > lastDate);   // 這場夜盤是在 0050 最新收盤之後
-        const sday = fresh ? lastDate : q.sdate;
-        $('nightPrice').textContent = q.price.toLocaleString() + '（' + (q.contract || '近月') + '）';
-        $('nightChg').innerHTML = pctTxt(pct) + ` <span style="color:#64748b">vs 日盤結算 ${{q.ref ? q.ref.toLocaleString() : '--'}}</span>`;
-        const src = q.source === 'yahoo' ? '｜來源：Yahoo 備援' : '';
-        const t = (q.time || '').replace(/^([0-9]{{2}})([0-9]{{2}}).*/, '$1:$2');
-        $('nightHead').textContent = (nightSession()
-          ? `🌙 台指期夜盤即時（${{md(sday)}} 15:00 起，報價 ${{t}}，每 60 秒更新）`
-          : `🌙 最近一場夜盤（${{md(sday)}} 15:00 ~ 隔天 05:00，收在 ${{t}}）`) + src;
-
-        if (fresh) $('sigNight').innerHTML = pctTxt(pct);
-        if (!fresh) {{
-          $('nightEst').textContent = '--'; $('nightAdd').textContent = '--';
-          $('nightState').textContent = '⚪ 這場夜盤已反映在最新收盤裡（今晚 15:00 開始新的一場）';
-          $('nightState').style.color = '#64748b';
-          return;
-        }}
-        const est = CLOSES[CLOSES.length - 1] * (1 + pct / 100);
-        const win = CLOSES.slice(-19).concat([est]);
-        const ma = win.reduce((a, b) => a + b, 0) / win.length;
-        const sd = Math.sqrt(win.reduce((a, b) => a + (b - ma) ** 2, 0) / win.length);
-        const addP = Math.min(ma * (1 + BIAS_TH / 100), ma + (BB_TH / 10) * 2 * sd);
-        const diff = (est / addP - 1) * 100;
-        $('nightEst').textContent = est.toFixed(2) + ' 元';
-        $('nightAdd').textContent = diff <= 0 ? `已低於（${{addP.toFixed(2)}}）` : `還差 ${{diff.toFixed(1)}}%（${{addP.toFixed(2)}}）`;
-
-        let st, col;
-        if (est <= addP) {{ st = '🔴 預估跌到下軌價'; col = '#b91c1c'; }}
-        else if (pct <= HEAVY) {{ st = `🟣 夜盤重挫（≤ ${{HEAVY}}%）`; col = '#6d28d9'; }}
-        else if (pct <= SIG) {{ st = `🟣 夜盤大跌（≤ ${{SIG}}%）`; col = '#7c3aed'; }}
-        else if (diff < 2) {{ st = '🟠 接近下軌價（差不到 2%）'; col = '#c2410c'; }}
-        else {{ st = '⚪ 平穩'; col = '#64748b'; }}
-        if (pct <= SIG && K_LAST !== null) {{
-          if (K_LAST < 20) st += '｜K 值低於 20';
-        }}
-        if (pct <= SIG && ev && ev.date !== 'live' && ev.n <= EVENT_DAYS) st += '｜同一波下跌';
-        $('nightState').textContent = st; $('nightState').style.color = col;
+          const q = await r.json();
+          if (!q.ok || !q.price || !(q.sdate >= LAST)) return;          // 比網頁收盤資料還舊的夜盤不顯示
+          const t = q.time || '', ended = t.startsWith('050000');
+          // Yahoo 會把週末／假日前那場夜盤標成下一個交易日 05:00，仍是最新收盤之後的那一場
+          const fresh = q.sdate === LAST || ended;
+          const when = ended ? '05:00 收盤' : `${{t.slice(0, 2)}}:${{t.slice(2, 4)}} 報價`;
+          el.textContent = `夜盤 ${{q.pct > 0 ? '+' : ''}}${{q.pct.toFixed(2)}}%（${{when}}`
+            + (fresh ? `，預估 ${{(CLOSE * (1 + q.pct / 100)).toFixed(2)}}` : '') + '）';
+        }} catch (e) {{ console.warn('night quote', e); }}
       }}
       update();
       setInterval(() => {{ if (nightSession()) update(); }}, 60000);
-    }} catch (e) {{ console.warn('night box failed', e); }} }})();
+    }} catch (e) {{ console.warn('night line failed', e); }} }})();
 
     // ===== 台灣 50 盤中漲跌排行（一次抓 50 檔即時報價）=====
     (function movers() {{ try {{
@@ -1447,23 +1054,23 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       }},
       {{
         x: chartData.dates, y: chartData.bb_upper, name: '布林上軌(右軸)', type: 'scatter', mode: 'lines',
-        line: {{ color: '#16a34a', width: 1.4, dash: 'dashdot' }}, yaxis: 'y2'
+        line: {{ color: '#16a34a', width: 1.4, dash: 'dashdot' }}, yaxis: 'y2', visible: 'legendonly'
       }},
       {{
         x: chartData.dates, y: chartData.bb_lower, name: '布林下軌(右軸)', type: 'scatter', mode: 'lines',
-        line: {{ color: '#7c3aed', width: 1.4, dash: 'dashdot' }}, yaxis: 'y2'
+        line: {{ color: '#7c3aed', width: 1.4, dash: 'dashdot' }}, yaxis: 'y2', visible: 'legendonly'
       }},
       {{
         x: chartData.dates, y: chartData.floor, name: '地板線 {etf['floor_threshold']:.2f}%(右軸)', type: 'scatter', mode: 'lines',
         line: {{ color: '#dc2626', width: 1.8, dash: 'dash' }}, yaxis: 'y2'
       }},
       {{
-        x: chartData.trial_dates, y: chartData.trial_prices, name: '● 地板線＋({TRIAL_VOL_MULTIPLIER}x量)', type: 'scatter', mode: 'markers',
-        marker: {{ symbol: 'circle', size: 10, color: '#f97316', line: {{ color: '#ffffff', width: 1.5 }} }},
+        x: chartData.sig1_dates, y: chartData.sig1_prices, name: '大跌訊號', type: 'scatter', mode: 'markers',
+        marker: {{ symbol: 'circle', size: 11, color: '#f59e0b', line: {{ color: '#ffffff', width: 1.5 }} }},
         yaxis: 'y2'
       }},
       {{
-        x: chartData.extreme_dates, y: chartData.extreme_prices, name: '▲ 地板線＋下軌＋({VOL_MULTIPLIER}x量)', type: 'scatter', mode: 'markers',
+        x: chartData.sig2_dates, y: chartData.sig2_prices, name: '強烈訊號', type: 'scatter', mode: 'markers',
         marker: {{ symbol: 'triangle-up', size: 13, color: '#dc2626', line: {{ color: '#ffffff', width: 1.5 }} }},
         yaxis: 'y2'
       }}
@@ -1485,7 +1092,12 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
 
     // ===== 時間區間按鈕：一律以「最後一個交易日」為終點往回推，按幾次、什麼順序都一樣 =====
     // 同時依可見區間重新縮放左右兩個 Y 軸，短區間也看得清楚
+    // 布林通道預設隱藏；從圖例打開時才納入縮放範圍
+    const chartEl = document.getElementById('chart');
+    const bbShown = () => (chartEl.data || []).some(t => t.name.startsWith('布林') && t.visible === true);
+    let curMonths = 12;
     function setRange(months, btn) {{
+      curMonths = months;
       const dates = chartData.dates;
       const last = dates[dates.length - 1];
       let startIdx = 0;
@@ -1500,7 +1112,7 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       const xr = [dates[startIdx], pad.toISOString().slice(0, 10)];
 
       const sl = a => a.slice(startIdx);
-      const prices = [].concat(sl(chartData.close), sl(chartData.bb_upper), sl(chartData.bb_lower), sl(chartData.floor))
+      const prices = [].concat(sl(chartData.close), sl(chartData.floor), ...(bbShown() ? [sl(chartData.bb_upper), sl(chartData.bb_lower)] : []))
                        .filter(v => typeof v === 'number' && isFinite(v));
       const pMin = Math.min(...prices), pMax = Math.max(...prices), pPad = (pMax - pMin) * 0.06 || 1;
       const vMax = Math.max(...sl(chartData.vol).filter(v => isFinite(v)));
@@ -1514,6 +1126,7 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
       document.querySelectorAll('.rbtn').forEach(b => b.classList.toggle('active', b === btn));
     }}
     setRange(12, document.querySelector('.rbtn[data-m="12"]'));
+    if (chartEl.on) chartEl.on('plotly_restyle', () => setRange(curMonths, document.querySelector(`.rbtn[data-m="${{curMonths}}"]`)));
 
     function filterTable(key, btn) {{
       currentFilter = key;
@@ -1567,10 +1180,16 @@ def generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stoc
 def main():
     etf, chart_data = fetch_0050()
     tw50_rows, failed_tickers, source_label, stock_missing_str, list_warn, market = fetch_tw50(etf["official_days"])
-    night_rows, night_note = fetch_night_history()
     sig_hist = signal_history(etf["df"], market["hit_cnt"])
+    # 圖表標記：大跌訊號（未達強烈）與強烈訊號出現的日子
+    cdf = etf["df"].loc[chart_data["dates"][0]:]
+    cnt = market["hit_cnt"].reindex(cdf.index).fillna(0)
+    for lv in (1, 2):
+        days = [d for d in cdf.index if signal_level(cnt[d], cdf.at[d, "Bias20"]) == lv]
+        chart_data[f"sig{lv}_dates"] = [d.strftime("%Y-%m-%d") for d in days]
+        chart_data[f"sig{lv}_prices"] = [round(float(cdf.at[d, "Close"]), 2) for d in days]
     generate_html(etf, chart_data, tw50_rows, failed_tickers, source_label, stock_missing_str, list_warn,
-                  sig_hist, night_rows, night_note)
+                  sig_hist)
 
 
 if __name__ == "__main__":
